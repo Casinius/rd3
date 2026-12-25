@@ -114,7 +114,19 @@ pub struct TireForce {
 }
 
 impl BrushTire {
-    pub fn new(profile: TireProfile) -> Self {
+    /// 用轮胎档案与**名义单轮载荷**（N）构造刷子模型。
+    ///
+    /// `nominal_fz` 必须与运行时传给 `mu_for_load` / `contact_half_length_at` /
+    /// `peak_slip_ratio` 的名义载荷是同一个基准（vehicle 侧取
+    /// `mass * g / 4`）：刷毛刚度按该载荷反解，使名义载荷处峰值滑移达到
+    /// 设计值 `shape_peak_phi / Cx`。旧实现这里硬编码 3500 N，而运行时用
+    /// 车重/4，导致轻车（~1000 kg → 2450 N）的峰值滑移被系统性压低。
+    pub fn new(profile: TireProfile, nominal_fz: f32) -> Self {
+        let nominal_fz = if nominal_fz.is_finite() && nominal_fz > 1.0 {
+            nominal_fz
+        } else {
+            3500.0
+        };
         // 接触印迹半长：实测量级 0.08–0.20 m。
         // 竖直载荷下印迹长度 ∝ sqrt(width · diameter)，用 0.35 系数拟合
         // （205/50R16 得 ~0.11 m，F1 光头胎得 ~0.16 m，卡车得 ~0.30 m）。
@@ -122,9 +134,10 @@ impl BrushTire {
             (0.35 * (profile.width_m * 2.0 * profile.radius_m).sqrt()).clamp(0.03, 0.45);
 
         // 刷毛刚度：把「无量纲刷子刚度 Cx」换算成物理的 c_p。
-        // 刷子模型里峰值滑移 σ_peak ≈ 3·μ·Fz / (4·c_p·a·w)，代入典型值反解 c_p。
-        // 这里用 profile 的 Cx 直接定 c_p，保证不同胎的峰值位置符合类别。
-        let nominal_fz = 3500.0; // 名义单轮载荷（N）
+        // 刷子模型里峰值滑移 σ_peak ≈ 3·μ·Fz / (4·c_p·a·w)，在名义载荷
+        // fz = nominal_fz、a = a0 处反解 c_p，使 σ_sl = 1/Cx（未乘形状峰值）。
+        // 这里用 profile 的 Cx 直接定 c_p，保证不同胎的峰值位置符合类别；
+        // 关键是名义载荷基准与运行时一致。
         let sigma_peak_long = 1.0 / profile.brush_stiffness_long.max(1.0);
         let sigma_peak_lat = 1.0 / profile.brush_stiffness_lat.max(1.0);
         let tread_stiffness_n_per_m2 = 3.0 * profile.mu_peak * nominal_fz
@@ -292,6 +305,29 @@ impl BrushTire {
         let sigma_sl =
             (3.0 * f_max / self.contact_area_at(a).max(1.0)).max(1e-3);
         (self.shape_peak_phi * sigma_sl).clamp(0.02, 0.5)
+    }
+
+    /// 带 camber 修正的侧向/纵向峰值比例（含 `lat_mu_scale` 与 1.2 上限）。
+    ///
+    /// * 负 camber（顶部内倾，γ<0）：印迹压力分布被拉平，侧向峰值附着上升，
+    ///   `gain = 1 + camber_gain · min(-γ, 0.12)`；
+    /// * 正 camber（γ>0）：印迹被压窄，侧向峰值附着下降，
+    ///   `gain = max(1 - camber_gain · min(γ, 0.12), 0.5)`（下限 0.5 防极端）；
+    /// * 最终 `lat_mu = clamp(lat_mu_scale * gain, 0, 1.2)`。
+    ///
+    /// 两处（滑移力与组合裁剪）必须共用这一函数，保证摩擦椭圆一致。
+    fn lat_mu_with_camber(&self, camber_rad: f32) -> f32 {
+        let camber = if camber_rad.is_finite() {
+            camber_rad.clamp(-0.12, 0.12)
+        } else {
+            0.0
+        };
+        let gain = if camber < 0.0 {
+            1.0 + self.profile.camber_gain * (-camber)
+        } else {
+            (1.0 - self.profile.camber_gain * camber).clamp(0.5, 1.0)
+        };
+        (self.profile.lat_mu_scale * gain).clamp(0.0, 1.2)
     }
 
     /// 载荷修正后的有效 μ。
@@ -560,7 +596,9 @@ impl BrushTire {
     /// 带 camber 的 [`Self::force`]。
     ///
     /// `camber_rad` 是轮胎相对路面的外倾角（rad，负 = 顶部内倾）。负 camber
-    /// 抬高侧向峰值附着：`μ_lat = μ·lat_mu_scale·(1 + camber_gain·|γ|)`。
+    /// 抬高侧向峰值附着，正 camber 压低侧向峰值附着：
+    /// `μ_lat = clamp(lat_mu_scale * gain, 0, 1.2)`，`gain` 见
+    /// [`Self::lat_mu_with_camber`]。
     ///
     /// 两条独立的 camber 效应分别建模，不要混：
     /// * **camber gain**（这里）：侧倾改变压力分布 → 侧偏刚度/峰值附着上升；
@@ -598,13 +636,10 @@ impl BrushTire {
         // 纵/侧各自的峰值和全滑移阈值。侧向峰值由 lat_mu_scale 压低，
         // 形状也走独立的 normalized_shape_lat。
         //
-        // camber gain：**只有当顶部内倾（负 camber）时**才抬高侧向附着——
-        // 负 camber 把接地印迹的压力分布拉平，侧偏刚度和峰值侧向附着一起
-        // 上升；反之正 camber 会把印迹压成一条线，反而降低。上限 1.2 倍，
-        // 倾角上限 0.12 rad（约 7°），避免极端姿态把 μ 推过物理上限。
-        let neg_camber = (-camber_rad).clamp(0.0, 0.12);
-        let gain = 1.0 + self.profile.camber_gain * neg_camber;
-        let lat_mu = (self.profile.lat_mu_scale * gain).clamp(0.0, 1.2);
+        // camber gain：负 camber（顶部内倾）抬高侧向峰值，正 camber 压低；
+        // 两处统一走 `lat_mu_with_camber`（含 0.12 rad 倾角上限与 1.2 倍
+        // 侧向峰值上限），避免滑移力与组合裁剪使用不同椭圆。
+        let lat_mu = self.lat_mu_with_camber(camber_rad);
         let f_max_lat = f_max * lat_mu;
         let contact_half_length = self.contact_half_length_at(fz, nominal_fz);
         let sigma_sl_long =
@@ -717,10 +752,7 @@ impl BrushTire {
         }
         let mu = self.mu_for_load(fz, nominal_fz) * surface_mu;
         let f_max = mu * fz;
-        let neg_camber = (-camber_rad).clamp(0.0, 0.12);
-        let gain = 1.0 + self.profile.camber_gain * neg_camber;
-        let lat_mu = (self.profile.lat_mu_scale * gain).clamp(0.0, 1.2);
-        let f_max_lat = f_max * lat_mu;
+        let f_max_lat = f_max * self.lat_mu_with_camber(camber_rad);
         let fx_norm = fx / f_max.max(1e-9);
         let fy_norm = fy / f_max_lat.max(1e-9);
         let r = fx_norm.hypot(fy_norm);
@@ -743,7 +775,7 @@ mod tests {
     use crate::tire_profile::{TireClass, build_profile};
 
     fn tire(class_id: &str) -> BrushTire {
-        BrushTire::new(build_profile(class_id, None))
+        BrushTire::new(build_profile(class_id, None), 3500.0)
     }
 
     #[test]
@@ -818,8 +850,8 @@ mod tests {
     /// 光头胎应比街胎更"咬"：同样滑移下给出更大的力。
     #[test]
     fn slick_has_more_grip_than_street() {
-        let slick = BrushTire::new(build_profile("90gp", None));
-        let street = BrushTire::new(build_profile("msv0", None));
+        let slick = BrushTire::new(build_profile("90gp", None), 3500.0);
+        let street = BrushTire::new(build_profile("msv0", None), 3500.0);
         assert_eq!(slick.profile.class, TireClass::Slick);
         let fs = slick.force(3.0, 0.0, 30.0, 4000.0, 1.0, 3500.0);
         let ft = street.force(3.0, 0.0, 30.0, 4000.0, 1.0, 3500.0);
@@ -865,7 +897,7 @@ mod tests {
     #[test]
     fn two_d_brush_pure_limits_match_normalized_shapes() {
         for id in ["90gp", "msv0", "doff"] {
-            let t = BrushTire::new(build_profile(id, None));
+            let t = BrushTire::new(build_profile(id, None), 3500.0);
             let (fz, nominal) = (3500.0, 3500.0);
             let mu = t.mu_for_load(fz, nominal) * fz;
             let mu_lat = mu * t.profile.lat_mu_scale;
@@ -892,7 +924,7 @@ mod tests {
     #[test]
     fn two_d_brush_combined_force_inside_anisotropic_ellipse_and_reduces_axis() {
         for id in ["90gp", "bgtx", "msv0", "bamo", "doff"] {
-            let t = BrushTire::new(build_profile(id, None));
+            let t = BrushTire::new(build_profile(id, None), 3500.0);
             let (fz, nominal) = (4200.0, 3500.0);
             let mu = t.mu_for_load(fz, nominal) * fz;
             let mu_lat = mu * t.profile.lat_mu_scale;
@@ -1103,7 +1135,7 @@ mod tests {
         let mut p = build_profile("45gt", None);
         p.brush_stiffness_lat = p.brush_stiffness_long;
         p.lat_mu_scale = 1.0;
-        let t = BrushTire::new(p);
+        let t = BrushTire::new(p, 3500.0);
         let f = t.force(0.03, 0.02, 30.0, 4000.0, 1.0, 3500.0);
         let expected = 0.02 / 0.03;
         assert!(
@@ -1118,7 +1150,7 @@ mod tests {
         let base = tire("45gt");
         let mut p = build_profile("45gt", None);
         p.brush_stiffness_lat *= 2.0;
-        let changed = BrushTire::new(p);
+        let changed = BrushTire::new(p, 3500.0);
 
         let long = base.force(1.0, 0.0, 30.0, 4000.0, 1.0, 3500.0);
         let b = changed.force(1.0, 0.0, 30.0, 4000.0, 1.0, 3500.0);
@@ -1141,7 +1173,7 @@ mod tests {
         // 只改侧向峰值比例时，纯纵向力必须逐值不变。
         let mut p = build_profile("45gt", None);
         p.lat_mu_scale = 0.5;
-        let changed = BrushTire::new(p);
+        let changed = BrushTire::new(p, 3500.0);
         let c = changed.force(1.0, 0.0, 30.0, 4000.0, 1.0, 3500.0);
         assert!(
             (long.fx - c.fx).abs() < long.fx.abs().max(1.0) * 1e-5,

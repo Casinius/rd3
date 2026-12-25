@@ -69,46 +69,24 @@ impl Axle {
         let a = if front { &t.front } else { &t.rear };
         let k = a.spring_n_per_m;
         let c = 2.0 * a.damper_critical_ratio * (mass * SPRUNG_FRACTION * k).sqrt();
-        let (kind, bump, droop, motion_ratio, deflection) = match t.class {
-            _ if t.car_id == "goka" => (Geometry::Rigid, 0.0, 0.0, 1.0, 0.008),
-            CarClass::Formula => (Geometry::DoubleWishbone, 0.046, 0.035, 0.75, 0.009),
-            CarClass::GT => (Geometry::DoubleWishbone, 0.078, 0.060, 0.85, 0.013),
-            CarClass::Touring => (
-                if front {
-                    Geometry::MacPherson
-                } else {
-                    Geometry::MultiLink
-                },
-                0.10,
-                0.085,
-                0.95,
-                0.014,
-            ),
-            CarClass::Heavy => (Geometry::SolidAxle, 0.14, 0.11, 1.0, 0.020),
+        let (bump, droop, motion_ratio, deflection) = match t.class {
+            _ if t.car_id == "goka" => (0.0, 0.0, 1.0, 0.008),
+            CarClass::Formula => (0.046, 0.035, 0.75, 0.009),
+            CarClass::GT => (0.078, 0.060, 0.85, 0.013),
+            CarClass::Touring => (0.10, 0.085, 0.95, 0.014),
+            CarClass::Heavy => (0.14, 0.11, 1.0, 0.020),
         };
-        // Known topology overrides, independent of the coarse performance class.
-        // Both S2000 generations and the first-generation NSX use double wishbones
-        // front/rear; the EP3-generation Civic Type R keeps its MacPherson front
-        // but pairs it with a rear reactive-link double wishbone (2001 Honda
-        // factbook: マクファーソン式/ダブルウイッシュボーン式). Sources and limits:
-        // docs/vehicle-audit/README.md in rbfx host. Hardpoints, motion ratio,
-        // rates and damping remain uncalibrated class priors.
-        let kind = match (t.car_id.as_str(), front) {
-            ("hs2k" | "hnsx", _) => Geometry::DoubleWishbone,
-            ("hc06", false) => Geometry::DoubleWishbone,
-            // Pajero Evolution E-V55W（道版，gazoo 目录）：前双叉臂螺旋
-            // 弹簧、后多连杆（双叉臂式）螺旋弹簧，四轮独立——Heavy 类
-            // 的整体桥先验对它不成立。硬点/频率仍是类先验。
-            ("doff", true) => Geometry::DoubleWishbone,
-            ("doff", false) => Geometry::MultiLink,
-            // 350Z（Z33）全代际前后多连杆（Nissan 2007 press kit
-            // "independent multi-link suspension"、Edmunds、velocityjournal；
-            // 见 sources/nissan-350z-nismo-search.md）。Touring 类前
-            // MacPherson 先验不成立；后轴本来就是 MultiLink，写全两轴。
-            ("jtra" | "msv3", _) => Geometry::MultiLink,
-            _ => kind,
+        // 拓扑先验 + 已知车型覆盖由 `tuning::axle_topology` 统一决定
+        // （S2000/NSX 双叉臂、EP3 前麦弗逊后双叉臂、Pajero 前双叉臂后多连杆、
+        // 350Z 前后多连杆、卡丁刚性轴）。硬点/运动比/频率仍是类先验。
+        let kind = match crate::tuning::axle_topology(t.class, t.car_id.as_str(), front) {
+            crate::tuning::AxleTopology::MacPherson => Geometry::MacPherson,
+            crate::tuning::AxleTopology::DoubleWishbone => Geometry::DoubleWishbone,
+            crate::tuning::AxleTopology::MultiLink => Geometry::MultiLink,
+            crate::tuning::AxleTopology::SolidAxle => Geometry::SolidAxle,
+            crate::tuning::AxleTopology::Rigid => Geometry::Rigid,
         };
-        // Input k is already wheel-equivalent. Convert to element units exactly once.
+        // 输入 k 已经是轮心等效刚度；齿轮/摆臂刚度换算只做一次。
         let rate = k / (motion_ratio * motion_ratio);
         let spring: Arc<dyn Spring> = match t.class {
             CarClass::Formula => Arc::new(TorsionBar {
@@ -188,10 +166,14 @@ impl Axle {
                 } else {
                     // 静态外倾角：资产值是游戏占位值（hc06 −0.18 rad ≈ −10.3°、
                     // hs2k −0.15、jtra −0.10，真实公路车只有 −0.5°..−2.5°），
-                    // 硬钳到物理区间 ±3°。原来的 ±0.12（±6.9°）会让四轮一直
-                    // 带着 7° 负外倾，camber gain 一上就凭空多出 20% 侧向抓地。
+                    // 硬钳到物理区间 ±3°。即使外倾增益提到 0.55–0.80 rad/m
+                    // （1 g 压缩 0.04 m 约补 1.3–1.8°），静态上限 −3° 仍落在
+                    // 赛道/街车合理范围，不再放大占位值。
                     camber.clamp(-0.052, 0.017)
                 },
+                // 外倾增益取自 `CarTuning` 每轴字段（`tuning::derive_with_body`
+                // 按拓扑先验填：双叉臂 0.80、多连杆 0.70、麦弗逊 0.55、
+                // 整体桥/刚性 0.0；后轴 ×0.9），仍支持逐车/逐轴覆盖。
                 camber_gain: a.camber_gain_per_m,
                 bump_steer: a.bump_steer_per_m,
             },

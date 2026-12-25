@@ -14,7 +14,7 @@
 //! | `spring_n_per_m` | 轮心等效垂直刚度 | CSV `spring_rate`（N/mm → N/m） |
 //! | `damper_critical_ratio` | 阻尼比（相对临界阻尼） | **推导**：GT 0.45、F1 0.6、卡车 0.35 |
 //! | `arb_n_per_m` | 轮心等效防倾杆刚度 | CSV `arb_stiffness × 500`（原始单位未定） |
-//! | `camber_gain_per_m` | 每 1 m 行程带来的外倾变化（rad） | **先验**：双叉臂 0.25、麦弗逊 0.35 |
+//! | `camber_gain_per_m` | 每 1 m 行程带来的外倾变化（rad） | **先验**：双叉臂 0.80、多连杆 0.70、麦弗逊 0.55、整体桥/扭力梁/刚性 0.0（后轴 ×0.9） |
 //! | `roll_center_m` | 侧倾中心高度 | **先验**：GT 0.05、F1 0.0、卡车 0.35 |
 //! | `bump_steer_per_m` | 每 1 m 压缩带来的前轮转角（rad） | **先验**：量产车 0.06 |
 //!
@@ -71,7 +71,7 @@ impl AxleTuning {
         spring_n_per_m: 40_000.0,
         damper_critical_ratio: 0.45,
         arb_n_per_m: 5_000.0,
-        camber_gain_per_m: 0.25,
+        camber_gain_per_m: 0.70,
         roll_center_m: 0.05,
         bump_steer_per_m: 0.0,
     };
@@ -92,21 +92,28 @@ pub enum CarClass {
 
 impl CarClass {
     /// `(前轮 ride freq Hz, 后轮 ride freq Hz, 阻尼比, 侧倾中心 m, 外倾增益 /m, 束角变化 /m)`
+    ///
+    /// 外倾增益是**拓扑先验**的类平均，实际每轴字段由 `derive_with_body`
+    /// 按 `axle_topology` 拆开填（双叉臂 0.80、多连杆 0.70、麦弗逊 0.55、
+    /// 整体桥/扭力梁/刚性 0.0；后轴保留 ×0.9）。这里保留每轴字段供覆盖/读取。
     pub fn priors(self) -> (f32, f32, f32, f32, f32, f32) {
         match self {
             // F1/方程式：轮频率约 4–5 Hz，阻尼比高，侧倾中心接近 0 甚至负
-            CarClass::Formula => (4.2, 4.6, 0.60, 0.00, 0.30, 0.0),
+            CarClass::Formula => (4.2, 4.6, 0.60, 0.00, 0.80, 0.0),
             // GT：1.6–1.8 Hz，阻尼比 0.4–0.5。
             //
             // 频率是从**侧倾梯度**反推的，不是拍的：侧倾刚度 ∝ 弹簧刚度 ∝ f²，
             // 而梯度 ∝ 1/f²。原来 2.0/2.1 Hz 给出 2.2 °/g，比真实运动型街车的
             // 3-5 °/g 硬一倍，弯里车身几乎不动（实测侧倾 1.5°、行程 27 mm）。
             // 降到 1.65 Hz 后梯度约 3.3 °/g。
-            CarClass::GT => (1.65, 1.7, 0.42, 0.05, 0.25, 0.02),
+            // 接入侧倾中心模型后，几何载荷转移不再经过弹簧，车身侧倾按
+            // (h_cg - h_rc)/h_cg 减小（GT h_rc=0.05 约减 10%）；这是物理正确的，
+            // 不为保住旧 3.3 °/g 而回退先验。
+            CarClass::GT => (1.65, 1.7, 0.42, 0.05, 0.80, 0.02),
             // 房车/拉力：略软，行程更大
-            CarClass::Touring => (1.5, 1.55, 0.40, 0.08, 0.28, 0.03),
+            CarClass::Touring => (1.5, 1.55, 0.40, 0.08, 0.55, 0.03),
             // 卡车：1.2 Hz 左右，侧倾中心高（整体桥），外倾几乎不变
-            CarClass::Heavy => (1.25, 1.35, 0.35, 0.35, 0.08, 0.0),
+            CarClass::Heavy => (1.25, 1.35, 0.35, 0.35, 0.00, 0.0),
         }
     }
 
@@ -127,6 +134,62 @@ impl CarClass {
         } else {
             CarClass::Touring
         }
+    }
+}
+
+/// 悬架连杆拓扑（只用于先验；具体几何模型在 `sim::suspension`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AxleTopology {
+    MacPherson,
+    DoubleWishbone,
+    MultiLink,
+    SolidAxle,
+    Rigid,
+}
+
+/// 按车型类别 + 已知车型拓扑覆盖，返回该轴连杆拓扑。
+///
+/// 已知车型覆盖（依据见 `docs/vehicle-audit/README.md`）：
+/// * `hs2k` / `hnsx`：前后双叉臂（S2000 两代、第一代 NSX）；
+/// * `hc06`：EP3 前麦弗逊、后双叉臂；
+/// * `doff`：Pajero Evolution 前双叉臂、后多连杆；
+/// * `jtra` / `msv3`：350Z 前后多连杆；
+/// * `goka`：卡丁刚性轴（无悬架）。
+pub fn axle_topology(class: CarClass, car_id: &str, front: bool) -> AxleTopology {
+    use AxleTopology::*;
+    let base = match class {
+        CarClass::Formula => DoubleWishbone,
+        CarClass::GT => DoubleWishbone,
+        CarClass::Touring => {
+            if front {
+                MacPherson
+            } else {
+                MultiLink
+            }
+        }
+        CarClass::Heavy => SolidAxle,
+    };
+    if car_id == "goka" {
+        return Rigid;
+    }
+    match (car_id, front) {
+        ("hs2k" | "hnsx", _) => DoubleWishbone,
+        ("hc06", false) => DoubleWishbone,
+        ("doff", true) => DoubleWishbone,
+        ("doff", false) => MultiLink,
+        ("jtra" | "msv3", _) => MultiLink,
+        _ => base,
+    }
+}
+
+/// 外倾增益拓扑先验（rad/m）：双叉臂 0.80、多连杆 0.70、麦弗逊 0.55，
+/// 整体桥/扭力梁/刚性 0.0。真实双叉臂/多连杆赛道车约 0.6–1.5 rad/m。
+pub fn camber_gain_prior(topology: AxleTopology) -> f32 {
+    match topology {
+        AxleTopology::DoubleWishbone => 0.80,
+        AxleTopology::MultiLink => 0.70,
+        AxleTopology::MacPherson => 0.55,
+        AxleTopology::SolidAxle | AxleTopology::Rigid => 0.0,
     }
 }
 
@@ -407,7 +470,10 @@ pub fn derive_with_body(
         None => (wheelbase_m * 1.8, 1.2),
     };
     let class = CarClass::classify(mass_kg, wheelbase_m, body_len, body_h);
-    let (f_hz, r_hz, ratio, rc, cg, bs) = class.priors();
+    let (f_hz, r_hz, ratio, rc, _cg, bs) = class.priors();
+    // 外倾增益按实际连杆拓扑取先验（后轴保留 ×0.9），而不是车型类平均。
+    let camber_front = camber_gain_prior(axle_topology(class, car.car_id.as_str(), true));
+    let camber_rear = camber_gain_prior(axle_topology(class, car.car_id.as_str(), false)) * 0.9;
 
     // 质心纵向位置：默认车身原点（z=0）。原型数据给出静态前轴载荷占比时，
     // 由前后轴 z 反推 CG：front_share = (cg_z - rear_z) / (front_z - rear_z)。
@@ -495,7 +561,7 @@ pub fn derive_with_body(
             spring_n_per_m: spring_front,
             damper_critical_ratio: ratio,
             arb_n_per_m: arb_front,
-            camber_gain_per_m: cg,
+            camber_gain_per_m: camber_front,
             roll_center_m: rc,
             bump_steer_per_m: bs,
         },
@@ -503,7 +569,7 @@ pub fn derive_with_body(
             spring_n_per_m: spring_rear,
             damper_critical_ratio: ratio * 1.05,
             arb_n_per_m: arb_rear,
-            camber_gain_per_m: cg * 0.9,
+            camber_gain_per_m: camber_rear,
             roll_center_m: rc + 0.02,
             bump_steer_per_m: 0.0,
         },

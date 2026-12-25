@@ -258,3 +258,93 @@ fn fleet_static_corner_weights_with_asymmetric_axles() {
         }
     }
 }
+
+#[test]
+fn camber_gain_prior_is_topology_based_and_compression_adds_negative_camber() {
+    let car = CarData {
+        car_id: "test".into(),
+        mech: MechFile {
+            named: Mech {
+                mass_kg: Some(1200.0),
+                front_static_camber_rad: Some(-0.15),
+                rear_static_camber_rad: Some(-0.18),
+                ..Default::default()
+            },
+        },
+        sim_mech: None,
+        curve: None,
+    };
+    let v = Vehicle::new(&car);
+    let p = v.params();
+    assert!(
+        (p.camber_gain(0) - 0.80).abs() < 1e-6,
+        "GT 双叉臂前轴 camber gain 应≈0.80，实际 {}",
+        p.camber_gain(0)
+    );
+    assert!(
+        (p.camber_gain(2) - 0.80 * 0.9).abs() < 1e-6,
+        "后轴应保留 0.9 倍：{}",
+        p.camber_gain(2)
+    );
+    // 资产占位 -0.15/-0.18 仍钳在物理区间 -0.052..0.017。
+    assert!((p.camber_front_rad + 0.052).abs() < 1e-6);
+    assert!((p.camber_rear_rad + 0.052).abs() < 1e-6);
+
+    // 静态负 camber 两侧一致；压缩 0.04 m 后两侧都更负（顶部朝内）。
+    let link = p.axles[0].linkage;
+    let camber_rad = |tilt: f32, wheel: usize| {
+        -tilt
+            * if wheel % 2 == 1 {
+                1.0
+            } else {
+                -1.0
+            }
+    };
+    for side in [-1.0f32, 1.0f32] {
+        let wheel = if side < 0.0 { 0 } else { 1 };
+        let ride = link.pose(side, 0.0, 0.0);
+        let comp = link.pose(side, 0.04, 0.04);
+        let c0 = camber_rad(ride.tilt, wheel);
+        let c1 = camber_rad(comp.tilt, wheel);
+        assert!(
+            (c0 - p.camber_front_rad).abs() < 1e-5,
+            "静态外倾符号/大小不对: left/right wheel {wheel} c0={c0}"
+        );
+        assert!(
+            (c1 - c0 + 0.80 * 0.04).abs() < 0.006,
+            "压缩后外倾补偿应≈-0.032 rad，实际变化 {}",
+            c1 - c0
+        );
+    }
+
+    // Touring：前麦弗逊 0.55、后多连杆 0.70×0.9；Heavy 整体桥为 0。
+    let touring = CarData {
+        car_id: "test".into(),
+        mech: MechFile {
+            named: Mech {
+                mass_kg: Some(1400.0),
+                ..Default::default()
+            },
+        },
+        sim_mech: None,
+        curve: None,
+    };
+    let vt = Vehicle::new(&touring);
+    assert!((vt.params().camber_gain(0) - 0.55).abs() < 1e-6);
+    assert!((vt.params().camber_gain(2) - 0.70 * 0.9).abs() < 1e-6);
+
+    let heavy = CarData {
+        car_id: "test".into(),
+        mech: MechFile {
+            named: Mech {
+                mass_kg: Some(2000.0),
+                ..Default::default()
+            },
+        },
+        sim_mech: None,
+        curve: None,
+    };
+    let vh = Vehicle::new(&heavy);
+    assert_eq!(vh.params().camber_gain(0), 0.0);
+    assert_eq!(vh.params().camber_gain(2), 0.0);
+}

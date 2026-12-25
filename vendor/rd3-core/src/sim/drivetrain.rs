@@ -7,7 +7,11 @@
 //! [`super::differential`]（开放式，资产里没有限滑规格）。
 //! 还缺的：离合/液力变矩器、涡轮迟滞。这些没有资产来源，必须自己写。
 
-use super::differential::DiffInput;
+use super::clutch::{
+    engagement_command_for_engine, engine_brake_torque, idle_governor_torque, redline_torque_factor,
+    Clutch, ClutchInput, ClutchSpec, REDLINE_SOFT_BAND_RAD_S,
+};
+use super::differential::{DiffInput, Differential, DifferentialState};
 use super::vehicle::{CarParams, DriveLayout, VehicleInput, VehicleState};
 
 /// 本子步传动计算的只读诊断值；不参与动力学计算。
@@ -20,9 +24,19 @@ pub struct DrivetrainDiagnostics {
     pub torque_limit_nm: f32,
     pub torque_limited: bool,
     pub actual_throttle: f32,
+    /// 离合器传给变速器输入轴的扭矩（N·m）；等于 `Drivetrain.engine_torque_nm`。
     pub engine_torque_nm: f32,
-    /// 差速器分给各轮（FL, FR, RL, RR）的传动扭矩（N·m），非驱动轮为 0；
-    /// 红线切断之前的值。
+    /// 发动机侧指示净扭矩（油门/TC/限转/发动机制动/怠速调节合成后、过离合器前）。
+    pub indicated_engine_torque_nm: f32,
+    /// 发动机角速度（rad/s，真实状态，可超出 idle..redline）。
+    pub engine_omega_rad_s: f32,
+    /// 离合器执行器接合量 0..1。
+    pub clutch_engagement: f32,
+    /// 上一子步离合器是否静摩擦锁止。
+    pub clutch_locked: bool,
+    /// 上一子步离合器相对角速度 engine − gearbox（rad/s）。
+    pub clutch_slip_rad_s: f32,
+    /// 差速器分给各轮（FL, FR, RL, RR）的传动扭矩（N·m），非驱动轮为 0。
     pub wheel_torque_nm: [f32; 4],
 }
 
@@ -31,7 +45,8 @@ pub struct Drivetrain {
     pub rpm: f32,
     /// 当前轮上驱动力（N），由 `update` 算好供 `drive_force_n` 读取（旧接口，保留）。
     pub drive_force_n: f32,
-    /// 发动机净扭矩（已含油门与发动机制动）。
+    /// 离合器传给变速器输入轴的净扭矩（N·m）。旧字段名保持不变：
+    /// `axle_input_torque_nm` 与 `tests/differential.rs` 的扭矩守恒用它。
     pub engine_torque_nm: f32,
     /// 当前总减速比 = 1 / gear_ratio_inverse。
     pub reduction: f32,
@@ -47,6 +62,21 @@ pub struct Drivetrain {
     torque_limit_nm: f32,
     torque_limited: bool,
     last_wheel_torque_nm: [f32; 4],
+    /// 发动机真实角速度（rad/s）：离合器锁止时被 gearbox 转速钳住，
+    /// 滑摩时按 `I_e·dω/dt = T_e − T_c` 积分，可超过 redline（由软限转压回）。
+    engine_omega_rad_s: f32,
+    /// 离合器（规格 + 状态）。
+    clutch: Clutch,
+    /// 上一子步的 dt，供 `wheel_torques_nm` 推进有状态差速器。
+    last_dt: f32,
+    /// 发动机侧指示净扭矩（过离合器前），诊断用。
+    indicated_engine_torque_nm: f32,
+    /// 最近一次离合器输出状态（诊断）。
+    clutch_locked: bool,
+    clutch_slip_rad_s: f32,
+    /// 中央 / 两根轴的轮间差速器状态（LSD/Locked 耦合用；Open/FixedSplit 忽略）。
+    diff_state_center: Option<DifferentialState>,
+    diff_state_axle: [DifferentialState; 2],
 }
 
 const SHIFT_TIME_S: f32 = 0.12;
@@ -68,6 +98,16 @@ impl Drivetrain {
             torque_limit_nm: 0.0,
             torque_limited: false,
             last_wheel_torque_nm: [0.0; 4],
+            engine_omega_rad_s: params.idle_rad_s,
+            clutch: Clutch::new(ClutchSpec::from_car(params)),
+            last_dt: 0.0,
+            indicated_engine_torque_nm: 0.0,
+            clutch_locked: false,
+            clutch_slip_rad_s: 0.0,
+            diff_state_center: params
+                .center_differential
+                .map(|_| DifferentialState::default()),
+            diff_state_axle: [DifferentialState::default(); 2],
         }
     }
 
@@ -81,8 +121,43 @@ impl Drivetrain {
             torque_limited: self.torque_limited,
             actual_throttle: self.last_throttle,
             engine_torque_nm: self.engine_torque_nm,
+            indicated_engine_torque_nm: self.indicated_engine_torque_nm,
+            engine_omega_rad_s: self.engine_omega_rad_s,
+            clutch_engagement: self.clutch.state.engagement,
+            clutch_locked: self.clutch_locked,
+            clutch_slip_rad_s: self.clutch_slip_rad_s,
             wheel_torque_nm: self.last_wheel_torque_nm,
         }
+    }
+
+    /// 发动机+飞轮+离合换算到驱动轮的惯量系数（阶段 1 默认 0.08 kg·m²）
+    /// 与滑摩期折算比例（阶段 1 = 1.0，保持与旧常数数值等价）。
+    pub fn engine_inertia_kg_m2(&self) -> f32 {
+        self.clutch.spec.engine_inertia_kg_m2
+    }
+
+    pub fn clutch_inertia_scale(&self) -> f32 {
+        self.clutch.inertia_scale()
+    }
+
+    /// 当前离合器规格（只读诊断/测试用）。
+    pub fn clutch_spec(&self) -> ClutchSpec {
+        self.clutch.spec
+    }
+
+    /// 覆盖离合器规格（标定/测试用，不涉及 FFI）。
+    pub fn set_clutch_spec(&mut self, spec: ClutchSpec) {
+        self.clutch.spec = spec;
+    }
+
+    /// 发动机角速度（rad/s）诊断。
+    pub fn engine_omega_rad_s(&self) -> f32 {
+        self.engine_omega_rad_s
+    }
+
+    /// 有状态差速器用的 dt 钩子（内联单测直接调 `wheel_torques_nm` 时用）。
+    pub fn set_last_dt(&mut self, dt: f32) {
+        self.last_dt = dt;
     }
 
     pub fn drive_force_n(&self, _params: &CarParams) -> f32 {
@@ -111,9 +186,11 @@ impl Drivetrain {
 
     /// 每个车轮（FL, FR, RL, RR）这一子步得到的传动扭矩（N·m），非驱动轮为 0。
     ///
-    /// 扭矩经 `Differential::split` 分配：四驱先过中央差速器再到前后轴的轮间差速器，
-    /// 两驱只过一根轴的轮间差速器。`wheel_omega` 是各轮**上一步**的角速度，
-    /// 开放式差速器不按它分扭矩，但它决定差速器壳（也就是发动机）应有的转速。
+    /// 扭矩经 [`Differential::split_step`] 分配：四驱先过中央差速器再到前后轴的
+    /// 轮间差速器，两驱只过一根轴的轮间差速器。每个差速器持有自己的
+    /// [`DifferentialState`]（LSD/Locked 的弹性-塑性耦合）；Open/FixedSplit 忽略
+    /// state 与 dt。`dt` 取 `update` 记下的 `last_dt`（内联单测可用 `set_last_dt`）。
+    /// `wheel_omega` 是各轮**上一步**的角速度。
     pub fn wheel_torques_nm(&mut self, params: &CarParams, wheel_omega: &[f32; 4]) -> [f32; 4] {
         let mut out = [0.0; 4];
         let input = self.axle_input_torque_nm();
@@ -121,37 +198,80 @@ impl Drivetrain {
             [wheel_omega[0], wheel_omega[1]],
             [wheel_omega[2], wheel_omega[3]],
         ];
+        let axle_mean_omega = [
+            (axle_omega[0][0] + axle_omega[0][1]) * 0.5,
+            (axle_omega[1][0] + axle_omega[1][1]) * 0.5,
+        ];
+        let dt = self.last_dt;
         match params.center_differential {
             // 四驱：中央差速器先分给前后轴，每根轴再由自己的轮间差速器分给左右轮。
             Some(center) => {
-                let c = center.split(&DiffInput {
-                    input_torque_nm: input,
-                    omega: [
-                        (axle_omega[0][0] + axle_omega[0][1]) * 0.5,
-                        (axle_omega[1][0] + axle_omega[1][1]) * 0.5,
-                    ],
-                });
+                let center_state = self
+                    .diff_state_center
+                    .get_or_insert_with(DifferentialState::default);
+                let c = center.split_step(
+                    center_state,
+                    &DiffInput {
+                        input_torque_nm: input,
+                        omega: axle_mean_omega,
+                    },
+                    dt,
+                );
                 for axle in 0..2 {
-                    let a = params.axle_differential.split(&DiffInput {
-                        input_torque_nm: c.output_torque_nm[axle],
-                        omega: axle_omega[axle],
-                    });
+                    let a = params.axle_differential.split_step(
+                        &mut self.diff_state_axle[axle],
+                        &DiffInput {
+                            input_torque_nm: c.output_torque_nm[axle],
+                            omega: axle_omega[axle],
+                        },
+                        dt,
+                    );
                     out[axle * 2..axle * 2 + 2].copy_from_slice(&a.output_torque_nm);
                 }
             }
             // 两驱：只有一根轴的轮间差速器；另一根轴是自由的。
-            None => {
-                let driven = match params.drive {
-                    DriveLayout::Front => 0,
-                    DriveLayout::Rear => 1,
-                    DriveLayout::All => 0,
-                };
-                let a = params.axle_differential.split(&DiffInput {
-                    input_torque_nm: input,
-                    omega: axle_omega[driven],
-                });
-                out[driven * 2..driven * 2 + 2].copy_from_slice(&a.output_torque_nm);
-            }
+            // 四驱但中央差速器是 None（配置缺失）：按前后 50/50 均分
+            // （等价 `FixedSplit { front_bias: 0.5 }`），不能静默把后轴丢掉。
+            None => match params.drive {
+                DriveLayout::Front | DriveLayout::Rear => {
+                    let driven = if params.drive == DriveLayout::Front { 0 } else { 1 };
+                    let a = params.axle_differential.split_step(
+                        &mut self.diff_state_axle[driven],
+                        &DiffInput {
+                            input_torque_nm: input,
+                            omega: axle_omega[driven],
+                        },
+                        dt,
+                    );
+                    out[driven * 2..driven * 2 + 2].copy_from_slice(&a.output_torque_nm);
+                }
+                DriveLayout::All => {
+                    debug_assert!(
+                        params.center_differential.is_some(),
+                        "DriveLayout::All 应有 center_differential；缺失时按 50/50 均分"
+                    );
+                    let mut center_state = DifferentialState::default();
+                    let c = Differential::FixedSplit { front_bias: 0.5 }.split_step(
+                        &mut center_state,
+                        &DiffInput {
+                            input_torque_nm: input,
+                            omega: axle_mean_omega,
+                        },
+                        dt,
+                    );
+                    for axle in 0..2 {
+                        let a = params.axle_differential.split_step(
+                            &mut self.diff_state_axle[axle],
+                            &DiffInput {
+                                input_torque_nm: c.output_torque_nm[axle],
+                                omega: axle_omega[axle],
+                            },
+                            dt,
+                        );
+                        out[axle * 2..axle * 2 + 2].copy_from_slice(&a.output_torque_nm);
+                    }
+                }
+            },
         }
         self.last_wheel_torque_nm = out;
         out
@@ -173,27 +293,24 @@ impl Drivetrain {
         traction_cap_n: [f32; 4],
         slip_target: f32,
     ) {
+        self.last_dt = dt;
         self.shift_timer = (self.shift_timer - dt).max(0.0);
 
         let near_stop = state.forward_speed_mps.abs() < 1.0;
         if input.shift_up && self.shift_timer <= 0.0 {
             if self.gear < 0 {
                 if near_stop {
-                    self.gear = 1;
-                    self.shift_timer = SHIFT_TIME_S;
+                    self.begin_shift(1);
                 }
             } else if (self.gear as usize) < params.gear_ratios.len() {
-                self.gear += 1;
-                self.shift_timer = SHIFT_TIME_S;
+                self.begin_shift(self.gear + 1);
             }
         }
         if input.shift_down && self.shift_timer <= 0.0 {
             if self.gear > 1 {
-                self.gear -= 1;
-                self.shift_timer = SHIFT_TIME_S;
+                self.begin_shift(self.gear - 1);
             } else if self.gear == 1 && near_stop {
-                self.gear = -1;
-                self.shift_timer = SHIFT_TIME_S;
+                self.begin_shift(-1);
             }
         }
 
@@ -208,51 +325,14 @@ impl Drivetrain {
         ];
         let shell_omega = driveline_omega(params, &wheel_omega);
         let reduction = self.reduction(params);
-        // 刚性传动算出的“轮速对应转速”。
-        let geared = (shell_omega * reduction).clamp(params.idle_rad_s, params.redline_rad_s);
+        let gear_sign = if self.gear < 0 { -1.0 } else { 1.0 };
+        // 变速器输入轴（离合器从动侧）角速度：倒车时轮速为负，
+        // 乘 gear_sign 后输入轴与发动机同向为正（解决旧模型倒车被 clamp 到 idle）。
+        let gearbox_omega = shell_omega * reduction * gear_sign;
 
-        // 离合器/变矩器滑移：起步或低速时，发动机可以脱离轮速升到扭矩区。
-        // 没有这一项，静止时 rpm 恒为怠速 → 扭矩取曲线最低点 → 车永远不动。
-        // 速度越低允许的滑移越大；到 15 m/s 之后基本刚性连接。
-        let driveline_speed_mps = shell_omega * params.wheel_radius_avg();
-        let slip = 1.0 - (driveline_speed_mps.abs() / 15.0).clamp(0.0, 1.0);
-        let free_rev = params.idle_rad_s
-            + (params.redline_rad_s * 0.55 - params.idle_rad_s) * input.throttle * slip;
-        let target_rpm = if self.shift_timer > 0.0 {
-            self.rpm
-        } else {
-            geared
-                .max(free_rev)
-                .clamp(params.idle_rad_s, params.redline_rad_s)
-        };
-        // 一阶跟随，避免转速瞬跳（机械上是离合滑移/惯量的粗糙替代）
-        self.rpm += (target_rpm - self.rpm) * (dt * 18.0).min(1.0);
-
-        // 自动换挡（占位：真正的换挡逻辑应看油门与坡度）
-        if self.shift_timer <= 0.0 && params.gear_ratios.len() > 1 && self.gear >= 1 {
-            if self.rpm > params.redline_rad_s * 0.985
-                && (self.gear as usize) < params.gear_ratios.len()
-            {
-                self.gear += 1;
-                self.shift_timer = SHIFT_TIME_S;
-            } else if self.rpm < params.idle_rad_s * 1.25
-                && self.gear > 1
-                && state.forward_speed_mps < 30.0
-            {
-                self.gear -= 1;
-                self.shift_timer = SHIFT_TIME_S;
-            }
-        }
-
-        let shape = torque_shape_at(
-            &params.torque_shape,
-            self.rpm,
-            params.idle_rad_s,
-            params.redline_rad_s,
-        );
         // 牵引力控制：前馈限扭 + 滑移率反馈（快切慢回）。
         //
-        // 1) 前馈：驱动轮当前载荷下的纵向附着上限（按轮预算后求和，见下），
+        // 1) 前馈：驱动轮当前载荷下的纵向附着上限（取各轮预算的最弱一侧，见下），
         //    换算成发动机扭矩上限（取峰值附着的 96%，让轮胎工作点在力-滑移
         //    曲线的上升段，那里对驱动力矩是稳定的）。
         // 2) 反馈：滑移率超过目标带时快速收油，回到带内后以有限速率
@@ -291,16 +371,15 @@ impl Drivetrain {
         };
         // 前馈附着限扭：engine_torque ≤ traction_force·r / (reduction·eff)。
         //
-        // 这里是旧标定：把各驱动轮的附着预算 `traction_cap_n` 求和（按轮计算、
-        // 再汇总）。开放式差速器下真正不触发空转的**输入**上限其实是
-        // n_driven · min(各驱动轮预算)（每轮扭矩相等，最弱一侧先空转），但直接
-        // 换用最小值会让单侧载荷转移时的限扭随悬挂振荡把油门砍到 0；45gt 的
-        // 极限测试因此提前翻车，doff 0-100 也变慢。按标定计划，把 TC 前馈换成
-        // 最弱一侧公式属于下一阶段（2b），需连同 TC 反馈一起重标定。
-        let traction_force_n: f32 = driven
-            .iter()
-            .map(|&i| traction_cap_n[i].max(0.0))
-            .sum();
+        // 已改为“最弱一侧”公式（P0 阶段先行落地）：traction_force =
+        // n_driven · min(各驱动轮预算)，开放式差速器下最弱一侧先空转。
+        // doff / 极限测试的标定留到后续阶段。
+        let traction_force_n: f32 = driven.len() as f32
+            * driven
+                .iter()
+                .map(|&i| traction_cap_n[i].max(0.0))
+                .fold(f32::INFINITY, f32::min)
+                .max(0.0);
         let tq_limit = if traction_force_n > 1.0 {
             traction_force_n * params.wheel_radius_avg()
                 / (reduction.abs() * DRIVETRAIN_EFFICIENCY).max(1e-3)
@@ -312,30 +391,110 @@ impl Drivetrain {
         } else {
             f32::INFINITY
         };
-        // 发动机制动随车速出现：静止时刹车扭矩会变成“倒车蠕动”，没有意义。
-        let speed_factor = (state.forward_speed_mps.abs() / 3.0).min(1.0);
-        let engine_brake = 0.06 * (1.0 - throttle) * speed_factor;
+
+        // 发动机扭矩：曲线按**真实** engine_omega（不是 HUD 的 rpm clamp）。
+        let idle = params.idle_rad_s;
+        let redline = params.redline_rad_s;
+        let spec = self.clutch.spec;
+        let engine_omega = self.engine_omega_rad_s;
+        let shape = torque_shape_at(&params.torque_shape, engine_omega, idle, redline);
         let requested_torque = params.peak_torque_nm * shape * throttle;
+        // 红线软限转：只乘正驱动扭矩，发动机制动负扭矩保留。
+        let redline_factor =
+            redline_torque_factor(engine_omega, redline, REDLINE_SOFT_BAND_RAD_S);
+        // 发动机制动按发动机角速度（rpm）给，替代旧的 |v|/3 车速因子。
+        let engine_brake = engine_brake_torque(
+            params.peak_torque_nm,
+            shape,
+            engine_omega,
+            redline,
+            throttle,
+            &spec,
+        );
+        // 怠速调节器：低于怠速且松油门时补扭，保证静止怠速不熄火；
+        // 离合分离时只作用于发动机，不会让车轮蠕动。
+        let idle_torque = idle_governor_torque(engine_omega, idle, throttle, &spec);
+        let indicated_torque = requested_torque.min(applied_limit) * redline_factor
+            - engine_brake
+            + idle_torque;
+
+        // 离合器：自动执行器指令（换挡/起步/刹停/行驶/倒挡）→ 滑摩或锁止。
+        let cmd = engagement_command_for_engine(
+            throttle,
+            self.shift_timer > 0.0,
+            self.gear,
+            state.forward_speed_mps,
+            engine_omega,
+            gearbox_omega,
+            idle,
+            redline,
+            &spec,
+            &params.torque_shape,
+            params.peak_torque_nm,
+            // 抓地预算（TC 关闭为 ∞）；离合内部再按 target·throttle 钳。
+            applied_limit,
+        );
+        let co = self.clutch.step(ClutchInput {
+            dt,
+            engine_omega_rad_s: engine_omega,
+            gearbox_omega_rad_s: gearbox_omega,
+            engine_torque_nm: indicated_torque,
+            engagement_command: cmd,
+        });
+        self.engine_omega_rad_s = co.engine_omega_rad_s;
+        self.clutch_locked = co.locked;
+        self.clutch_slip_rad_s = co.slip_omega_rad_s;
+        self.indicated_engine_torque_nm = indicated_torque;
+        // 对外语义：engine_torque_nm = 离合器传给变速器输入轴的扭矩
+        //（`axle_input_torque_nm` 与扭矩守恒测试用它）。
+        self.engine_torque_nm = co.transmitted_torque_nm;
+        // state.rpm 保持 HUD/FFI 兼容：真实发动机角速度夹在 idle..redline。
+        self.rpm = co.engine_omega_rad_s.clamp(idle, redline);
         self.traction_limit_n = traction_force_n;
         self.torque_limit_nm = tq_limit;
         self.torque_limited = self.tc_enabled && requested_torque > tq_limit + 1e-4;
-        self.engine_torque_nm = requested_torque.min(applied_limit)
-            - params.peak_torque_nm * shape * engine_brake;
         self.reduction = reduction;
         let direction = if self.gear < 0 { -1.0 } else { 1.0 };
         self.drive_force_n = direction * self.engine_torque_nm * reduction * DRIVETRAIN_EFFICIENCY
             / params.wheel_radius_avg();
+
+        // 自动换挡（占位：阈值逻辑本阶段不变，用本步子更新后的 rpm/engine_omega
+        // 判断；只加降挡过转保护——新档对应转速超过 redline*0.98 则禁止降挡）。
+        // 只有离合器已锁止（发动机与当前档位同步）才换挡：否则换挡后发动机仍
+        // 高速滑摩（离合器分开、转速不降）会连锁升到最高档（旧模型的假 rpm
+        // 跟随会在一步内降 1.8% 自动避开）。
+        let synced = self.clutch_locked;
+        if self.shift_timer <= 0.0 && synced && params.gear_ratios.len() > 1 && self.gear >= 1 {
+            if self.rpm > redline * 0.985 && (self.gear as usize) < params.gear_ratios.len() {
+                self.begin_shift(self.gear + 1);
+            } else if self.rpm < idle * 1.25 && self.gear > 1 && state.forward_speed_mps < 30.0 {
+                let new_gear = self.gear - 1;
+                let new_reduction = Self::reduction_for(new_gear, params);
+                let target_omega = (shell_omega * new_reduction * gear_sign).abs();
+                if target_omega <= redline * 0.98 {
+                    self.begin_shift(new_gear);
+                }
+            }
+        }
 
         self.last_throttle = throttle;
         state.gear = self.gear;
         state.rpm = self.rpm;
     }
 
-    fn reduction(&self, params: &CarParams) -> f32 {
-        if self.gear < 0 {
+    /// 开始换挡：立即切到新档并启动换挡计时。离合器分离由
+    /// `engagement_command(shifting = true)` 下发（cmd = 0），保持旧模型
+    /// “档位立即切换”的时间语义。
+    fn begin_shift(&mut self, new_gear: i8) {
+        self.gear = new_gear;
+        self.shift_timer = SHIFT_TIME_S;
+    }
+
+    fn reduction_for(gear: i8, params: &CarParams) -> f32 {
+        if gear < 0 {
             return 1.0 / params.reverse_ratio_inverse.max(1e-6);
         }
-        let idx = (self.gear.max(1) as usize) - 1;
+        let idx = (gear.max(1) as usize) - 1;
         params
             .gear_ratios
             .get(idx)
@@ -343,6 +502,10 @@ impl Drivetrain {
             .filter(|r| *r > 1e-6)
             .map(|r| 1.0 / r)
             .unwrap_or(1.0)
+    }
+
+    fn reduction(&self, params: &CarParams) -> f32 {
+        Self::reduction_for(self.gear, params)
     }
 }
 
@@ -357,29 +520,32 @@ fn driven_wheels(drive: DriveLayout) -> &'static [usize] {
 
 /// 变速器/主减输入侧（差速器壳）角速度，单位 rad/s。
 ///
-/// 两驱取该轴轮间差速器的输入角速度（左右平均）；四驱取中央差速器的输入
-/// 角速度（前后轴平均）。都由 `Differential::split` 返回，和扭矩分配用
-/// 同一个模型，不另行推导。
+/// 两驱取该轴轮间差速器的纯运动学输入角速度（左右平均）；四驱取中央
+/// 差速器的输入角速度（前后轴平均）。用 [`Differential::input_omega`]，
+/// 不再用 0 扭矩的 `split`（后者会带入扭矩耦合逻辑/状态）。
 fn driveline_omega(params: &CarParams, wheel_omega: &[f32; 4]) -> f32 {
     let front = (wheel_omega[0] + wheel_omega[1]) * 0.5;
     let rear = (wheel_omega[2] + wheel_omega[3]) * 0.5;
     match params.center_differential {
-        Some(center) => center
-            .split(&DiffInput {
-                input_torque_nm: 0.0,
-                omega: [front, rear],
-            })
-            .input_omega,
-        None => {
-            let driven = driven_wheels(params.drive);
-            params
+        Some(center) => center.input_omega([front, rear]),
+        None => match params.drive {
+            DriveLayout::Front => params
                 .axle_differential
-                .split(&DiffInput {
-                    input_torque_nm: 0.0,
-                    omega: [wheel_omega[driven[0]], wheel_omega[driven[1]]],
-                })
-                .input_omega
-        }
+                .input_omega([wheel_omega[0], wheel_omega[1]]),
+            DriveLayout::Rear => params
+                .axle_differential
+                .input_omega([wheel_omega[2], wheel_omega[3]]),
+            // 四驱但中央差速器缺失：按前后 50/50 均分（与 wheel_torques_nm 一致）。
+            DriveLayout::All => {
+                let front = params
+                    .axle_differential
+                    .input_omega([wheel_omega[0], wheel_omega[1]]);
+                let rear = params
+                    .axle_differential
+                    .input_omega([wheel_omega[2], wheel_omega[3]]);
+                0.5 * front + 0.5 * rear
+            }
+        },
     }
 }
 

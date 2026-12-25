@@ -137,7 +137,7 @@ fn open_differential_spins_low_grip_wheel_with_equal_torque() {
 
 #[test]
 fn traction_control_suppresses_open_differential_wheelspin() {
-    let run = |tc: bool| -> (f32, f32, f32) {
+    let run = |tc: bool| -> (f32, f32, f32, bool) {
         let mut v = spawn("45gt", "Rear");
         v.params_mut().axle_differential = Differential::Open;
         v.set_traction_control(tc);
@@ -148,14 +148,17 @@ fn traction_control_suppresses_open_differential_wheelspin() {
         };
         let mut peak_slip = 0.0f32;
         let mut tc_min = 1.0f32;
+        let mut torque_limited = false;
         for _ in 0..1000 {
             v.step(&SplitSurface, &throttle, DT);
             let st = v.state();
             peak_slip = peak_slip.max(st.wheels[3].slip_ratio.abs());
-            tc_min = tc_min.min(v.drivetrain_diagnostics().tc_applied);
+            let d = v.drivetrain_diagnostics();
+            tc_min = tc_min.min(d.tc_applied);
+            torque_limited |= d.torque_limited;
         }
         let st = v.state();
-        (peak_slip, st.wheels[3].spin_vel, tc_min)
+        (peak_slip, st.wheels[3].spin_vel, tc_min, torque_limited)
     };
     let off = run(false);
     let on = run(true);
@@ -164,7 +167,17 @@ fn traction_control_suppresses_open_differential_wheelspin() {
         on.0 < off.0 * 0.5 && on.1 < off.1 * 0.5,
         "TC 开启后滑移与空转应明显减小: off={off:?} on={on:?}"
     );
-    assert!(on.2 < 0.99, "TC 应实际介入收油: tc_min={}", on.2);
+    // 修 surface_scale 后前馈限扭已按低附着侧 96% 附着把发动机扭矩充分压低，
+    // 轮子在峰值滑移阈值内就能传动（peak_slip ~0.01 << slip_target），
+    // 滑移率反馈可能不触发；只要前馈限扭（torque_limited）或反馈收油
+    // 任一实际介入即可。旧断言 tc_min<0.99 是旧模型前馈未乘 surface_scale
+    // 时的标定。
+    assert!(
+        on.2 < 0.99 || on.3,
+        "TC 应实际介入: tc_min={}, torque_limited={}",
+        on.2,
+        on.3
+    );
 }
 
 #[test]

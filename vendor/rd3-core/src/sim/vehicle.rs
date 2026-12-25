@@ -36,9 +36,6 @@ pub const SUBSTEP_HZ: f32 = 1000.0;
 /// 牵引力控制前馈限扭取峰值附着的比例（略低于 1，保证工作点在稳定上升段）。
 const TRACTION_CAP_FRACTION: f32 = 0.96;
 
-/// 发动机+飞轮+离合的转动惯量（kg·m²），折算到驱动轮参与轮速积分。
-const ENGINE_INERTIA_KG_M2: f32 = 0.08;
-
 /// 各车种在**参考速度**（`DOWNFORCE_REF_SPEED` = 80 m/s ≈ 288 km/h）下的
 /// 下压力上限，以自重为单位。
 ///
@@ -66,15 +63,12 @@ const SUSP_MOUNT_ABOVE_CG: f32 = 0.30;
 const AIR_DENSITY: f32 = 1.225;
 const DOWNFORCE_REF_SPEED: f32 = 80.0;
 
-/// 下压力的**运行期**上限，以自重为单位（防止悬挂被压穿）。
-///
-/// 现代 GT3 在 200 km/h 约 1.6× 自重；给 1.2× 已经偏乐观，足以让车在弯里有
-/// 抓地、又不会把 0.28 m 的行程吃光（压穿硬限位后弹簧会把车弹起：实测 20 ms 内
-/// 垂直速度 −5.10 → +8.72 m/s，48 次重置里 18 次来自这里）。
-///
-/// 注意这**不是**下压力数据的量级来源——资产值的量级由
-/// [`DOWNFORCE_REF_WEIGHT_RATIO`] 在构造时按车种钳住。
-const DOWNFORCE_MAX_WEIGHT_RATIO: f32 = 1.2;
+// 运行期下压力上限：不再用 1.2× 自重一刀切。`downforce_ref_cap_ratio`
+// 给的是 80 m/s 参考速度下的类先验上限（Formula 3.0、GT 1.5、Touring 0.10、
+// Heavy 0.05），构造时资产下压力已经按它钳过；运行期随 v² 增长到同一上限即可。
+// 旧 1.2× 会让 Formula 在 50.6 m/s（182 km/h）、GT 在 71.5 m/s（257 km/h）
+// 就锁死，低速下压力被低估；悬挂压穿由 bump stop 兜住（suspension/mod.rs
+// bump end_force_n = preload*3），不需要靠下压力钳位防压穿。
 const ROLLING_RESISTANCE: f32 = 0.015;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +113,9 @@ pub struct CarParams {
     pub drag_area_m2: f32,
     pub downforce_front_n: f32,
     pub downforce_rear_n: f32,
+    /// 运行期下压力上限（N）：80 m/s 类先验参考比例 × 自重，
+    /// 由 `downforce_ref_cap_ratio(class)` 在构造时一次确定。
+    pub downforce_max_n: f32,
     pub max_steer_rad: f32,
     /// Ackermann 系数：内轮转角相对理想 Ackermann（≈1）的比例。
     /// 0 = 平行转向（两前轮同角），1 = 完全 Ackermann。资产无转向几何，按车型先验。
@@ -155,8 +152,6 @@ pub struct CarParams {
     // ---- B 层（`tuning::CarTuning`）：每轴 6 个可覆盖标量 ----
     pub damper_front: f32,
     pub damper_rear: f32,
-    pub camber_gain_front: f32,
-    pub camber_gain_rear: f32,
     pub roll_center_front: f32,
     pub roll_center_rear: f32,
     pub bump_steer_per_m: f32,
@@ -197,11 +192,7 @@ impl CarParams {
     }
 
     pub fn camber_gain(&self, wheel: usize) -> f32 {
-        if wheel < 2 {
-            self.camber_gain_front
-        } else {
-            self.camber_gain_rear
-        }
+        self.axles[wheel.min(3) / 2].linkage.camber_gain
     }
 
     pub fn roll_center(&self, wheel: usize) -> f32 {
@@ -372,13 +363,13 @@ impl CarParams {
 
         // 下压力：资产值视为 80 m/s 参考速度下的绝对值，先按车种钳到物理量级
         // （见 `downforce_ref_cap_ratio`），前后分配沿用资产比例。
-        let (downforce_front_n, downforce_rear_n) = {
+        let (downforce_front_n, downforce_rear_n, downforce_max_n) = {
             let f = m.front_downforce_n.unwrap_or(0.0).max(0.0);
             let r = m.rear_downforce_n.unwrap_or(0.0).max(0.0);
             let cap = downforce_ref_cap_ratio(t.class) * mass_kg * GRAVITY;
             let total = f + r;
             let scale = if total > cap && total > 0.0 { cap / total } else { 1.0 };
-            (f * scale, r * scale)
+            (f * scale, r * scale, cap)
         };
 
         Self {
@@ -402,6 +393,7 @@ impl CarParams {
             drag_area_m2,
             downforce_front_n: downforce_front_n,
             downforce_rear_n: downforce_rear_n,
+            downforce_max_n,
             max_steer_rad,
             ackermann_factor: match t.class {
                 // F1/方程式为改善低速转弯半径，常接近阿克曼；GT 偏运动化；街车/房车居中。
@@ -474,8 +466,6 @@ impl CarParams {
             chassis_center_local,
             damper_front: t.front.damper_critical_ratio,
             damper_rear: t.rear.damper_critical_ratio,
-            camber_gain_front: t.front.camber_gain_per_m,
-            camber_gain_rear: t.rear.camber_gain_per_m,
             roll_center_front: t.front.roll_center_m,
             roll_center_rear: t.rear.roll_center_m,
             bump_steer_per_m: t.front.bump_steer_per_m,
@@ -573,6 +563,30 @@ impl CarParams {
     pub fn downforce_k(&self) -> (f32, f32) {
         let r = DOWNFORCE_REF_SPEED * DOWNFORCE_REF_SPEED;
         (self.downforce_front_n / r, self.downforce_rear_n / r)
+    }
+
+    /// 给定车速下的总下压力（N）：随 v² 增长，但不超过构造时按车种确定的
+    /// 参考上限 `downforce_max_n`（80 m/s 类先验比例 × 自重）。
+    /// 非有限输入返回 0，避免气动项产生 NaN。
+    pub fn downforce_total_n(&self, speed_mps: f32) -> f32 {
+        if !speed_mps.is_finite() || speed_mps <= 0.0 {
+            return 0.0;
+        }
+        let (kf, kr) = self.downforce_k();
+        let total_k = kf + kr;
+        if !total_k.is_finite() || total_k <= 0.0 {
+            return 0.0;
+        }
+        let raw = total_k * speed_mps * speed_mps;
+        let cap = self.downforce_max_n.max(0.0);
+        if !raw.is_finite() {
+            return if raw == f32::INFINITY { cap } else { 0.0 };
+        }
+        if cap.is_finite() && cap > 0.0 && raw > cap {
+            cap
+        } else {
+            raw
+        }
     }
 }
 
@@ -763,7 +777,10 @@ impl Vehicle {
         if car.curve.is_some() {
             crate::assets::prototype::apply_tire(&mut profile, car.car_id.as_str());
         }
-        let brush = crate::sim::brush::BrushTire::new(profile);
+        // 名义单轮载荷基准必须贯穿 BrushTire 构造（刷毛刚度反解）与运行时
+        // 调用（μ 载荷敏感、印迹半长、峰值滑移）：两者取同一个 mass·g/4。
+        let nominal_fz = (params.mass_kg * GRAVITY / 4.0).max(1.0);
+        let brush = crate::sim::brush::BrushTire::new(profile, nominal_fz);
         // 射线从支点向下打，长度必须覆盖"最长的悬挂 + 下落余量"。
         // 用四轮里最大的 rest_len，加 0.6 m 余量（车轮离地/车体抬高时也能摸到地面）。
         // 太短会让车轮"看不见地面"→ 载荷归零 → 车穿过地面。
@@ -851,6 +868,11 @@ impl Vehicle {
         self.drivetrain.set_tc_enabled(enabled);
     }
 
+    /// 覆盖离合器规格（标定/测试用，不涉及 FFI）。
+    pub fn set_clutch_spec(&mut self, spec: super::clutch::ClutchSpec) {
+        self.drivetrain.set_clutch_spec(spec);
+    }
+
     pub fn traction_control_enabled(&self) -> bool {
         self.drivetrain.tc_enabled()
     }
@@ -894,7 +916,9 @@ impl Vehicle {
         // 每轮纵向附着上限（N），供牵引力控制前馈限扭。
         // 用上一子步的轮载荷（1 kHz 下滞后 1 ms，可忽略）。
         // 非驱动轮、未接地轮留 0；这些预算怎么汇总成 TC 前馈限扭见
-        // `Drivetrain::update`（目前仍按求和，开放式差速器的最弱一侧公式留待 2b）。
+        // `Drivetrain::update`（已是最弱一侧 `n_driven · min(预算)` 公式）。
+        // 路面系数 `surface_scale` 从该轮接触截面的载荷加权平均取（与轮胎力同源）；
+        // TARMAC = 1.0 时与旧值一致，低附着面 TC 前馈随之下调。
         let nominal_load_n = self.nominal_load_n();
         let mut traction_cap_n = [0.0f32; 4];
         let mut slip_target = 0.0f32;
@@ -902,6 +926,15 @@ impl Vehicle {
             if self.params.is_driven(i) {
                 let fz = self.state.wheels[i].load_n.max(0.0);
                 if fz > 1.0 {
+                    let mut num = 0.0f32;
+                    let mut den = 0.0f32;
+                    for s in self.state.wheels[i].slices.iter() {
+                        if s.load_n > 1.0 {
+                            num += s.load_n * s.surface_scale;
+                            den += s.load_n;
+                        }
+                    }
+                    let surface_scale = if den > 0.0 { num / den } else { 1.0 };
                     // 限扭目标取峰值附着的 96%：略低于峰值时轮胎工作点在
                     // 上升段（力-滑移斜率 > 0），轮速对附着上限是稳定的；
                     // 若正好卡在 100% 峰值，峰值两侧的力都 < 驱动力 → 任一
@@ -910,7 +943,8 @@ impl Vehicle {
                         TRACTION_CAP_FRACTION
                             * self.brush.mu_for_load(fz, nominal_load_n)
                             * self.thermal[i].tire_mu_multiplier()
-                            * fz;
+                            * fz
+                            * surface_scale;
                     let st = self.brush.peak_slip_ratio(fz, nominal_load_n);
                     slip_target = if slip_target <= 0.0 { st } else { slip_target.min(st) };
                 }
@@ -938,14 +972,13 @@ impl Vehicle {
             self.state.wheels[3].spin_vel,
         ];
         let drive_torque = self.drivetrain.wheel_torques_nm(&self.params, &wheel_omega);
-        // 传动系输入轴（差速器壳）折算到轮侧的转速：红线切断必须按
-        // 差速器壳转速来判断。开放式差速器单侧空转时，另一侧仍应得到
-        // 同样的扭矩，不能因为空转轮自己的转速超限就单独切掉它。
-        let driveline_rad_s =
-            self.drivetrain.driveline_omega(&self.params, &wheel_omega) * self.drivetrain.reduction;
         self.update_hubs(steer_fl, steer_fr);
         let mut hub_force = [0.0; 4];
         let mut arms = [Vec3::ZERO; 4];
+        // 每轮接触力/接触力矩先暂存，等四轮都算完后再做侧倾中心几何载荷转移
+        // 与车体质心受力累加（几何项需要同轴左右两轮的侧向力之和）。
+        let mut ground_force = [Vec3::ZERO; 4];
+        let mut contact_moment = [Vec3::ZERO; 4];
         for a in 0..2 {
             let i = a * 2;
             let [left, right] = [self.state.wheels[i], self.state.wheels[i + 1]];
@@ -1203,20 +1236,16 @@ impl Vehicle {
             // Axial component accelerates the hub. Transverse reactions and the
             // contact moment about the hub pass through the suspension links.
             hub_force[i] = ground.dot(up) - w.suspension_force_n;
-            let body = ground - up * hub_force[i];
-            force += body;
-            torque += (rot * arm).cross(body) + tire_moment + align_moment;
+            ground_force[i] = ground;
+            contact_moment[i] = tire_moment + align_moment;
             let fx = tire_fx;
             let mut brake_power_w = 0.0f32;
             // 驱动 / 制动扭矩
             let mut wheel_torque = 0.0;
             if self.params.is_driven(i) {
-                // Limit engine-driven free spin at redline, including in flight.
-                // 以传动系输入轴转速（差速器壳）为准，而不是单个车轮的转速。
-                let dir = drive_torque[i].signum();
-                if dir == 0.0 || driveline_rad_s * dir < self.params.redline_rad_s {
-                    wheel_torque += drive_torque[i];
-                }
+                // 红线保护已改到传动系发动机侧软限转（`redline_torque_factor`）；
+                // 这里不再逐轮硬切，避免开式差速器单侧空转误伤好轮。
+                wheel_torque += drive_torque[i];
             }
             if input.brake > 0.0 {
                 // 简化 ABS：制动扭矩按「卡钳能用到的附着」给上限，而不是直接
@@ -1230,7 +1259,7 @@ impl Vehicle {
                 //   S2000 AP2  38.2 m（实车 37.6，60-0 mph 实测换算）
                 //   350Z Nismo 37.8 m（实车 38.2，70-0 mph 实测换算）
                 // 剩下的 Civic FL5 32.7 m 比实车 36.7 m 短 11%：它的 μ=1.35 是
-                // 为补偿加速路径的损失而抬高的（见 ENGINE_INERTIA_KG_M2 注释），
+                // 为补偿加速路径的损失而抬高的（见 clutch::DEFAULT_ENGINE_INERTIA_KG_M2 注释），
                 // 而实车 FL5 的「制动 g / 侧向 g」是 1.03，另两台是 1.12-1.14。
                 // 同一个全局系数无法同时满足这两种比例，取多数车。
                 let brake_fade = self.thermal[i].brake_fade_multiplier();
@@ -1259,7 +1288,8 @@ impl Vehicle {
                     DriveLayout::All => 4.0,
                 };
                 let ratio = self.drivetrain.reduction;
-                inertia_w += ENGINE_INERTIA_KG_M2 * ratio * ratio / driven;
+                inertia_w += self.drivetrain.engine_inertia_kg_m2() * ratio * ratio / driven
+                    * self.drivetrain.clutch_inertia_scale();
             }
             let reaction = -fx * r;
             let mut omega = w.spin_vel + (wheel_torque + reaction) / inertia_w * dt;
@@ -1288,6 +1318,71 @@ impl Vehicle {
             w.spin = (w.spin + omega * dt).rem_euclid(std::f32::consts::TAU);
         }
 
+        // ---- 侧倾中心：几何载荷转移 + 弹性载荷转移 ----
+        //
+        // 标准模型把一根轴的侧向载荷转移拆开：
+        //   总转移  ΔFz_total = Fy_axle * h_cg / t
+        //   几何部分 ΔFz_geom  = Fy_axle * h_rc / t     （外侧加、内侧减，
+        //                                               直接作用在轮上）
+        //   弹性部分 ΔFz_el    = Fy_axle * (h_cg - h_rc) / t（通过弹簧/防倾杆，
+        //                                                     表现为车身侧倾）
+        //
+        // 实现：把几何载荷转移写成轮/车身之间的竖直力对。给外侧轮施加向下的
+        // `F_w = -ΔFz_geom`、内侧轮向上的 `+ΔFz_geom`（这里按轮位 x 符号：
+        // 左轮 x<0、右轮 x>0，`F_w_i = (x_i / half_track) * ΔFz_geom`），再加到
+        // `hub_force`。车身侧由 `body = ground - up * hub_force` 自动得到大小相等、
+        // 方向相反的竖直接反力（同一根轴上两轮等值反向 → 总垂向力守恒、无
+        // yaw/pitch 力矩；静态 Fy=0 时该力对恒为 0，静态轮载不变）。
+        // 这对车身绕纵向的力矩为 `-Fy_axle * h_rc`，恰好从轮胎侧向力作用在
+        // 接地印迹产生的 `+Fy_axle * h_cg` 侧倾力矩里扣掉几何份额，剩下的
+        // `Fy_axle * (h_cg - h_rc)` 才由弹簧/防倾杆承担 → 车身侧倾随 h_rc 增大
+        // 而减小，而轮上总垂向载荷转移仍是 `Fy_axle * h_cg / t`（与 h_rc 无关）。
+        let body_right = self.state.rotation * Vec3::X;
+        let h_cg = self.params.cg_height_m;
+        for a in 0..2 {
+            let track = 2.0
+                * if a == 0 {
+                    self.params.half_track_front_m
+                } else {
+                    self.params.half_track_rear_m
+                }
+                .max(0.1);
+            let mut fy_axle = 0.0f32;
+            for j in 0..2 {
+                let i = a * 2 + j;
+                let w = &self.state.wheels[i];
+                if w.contact {
+                    // 只取切向（去掉法向），再投影到车身 right 方向；
+                    // 正号 = 地面把车往车身右侧推（右转的向心侧）。
+                    let g = ground_force[i];
+                    let tangent = g - w.normal * g.dot(w.normal);
+                    fy_axle += tangent.dot(body_right);
+                }
+            }
+            if !fy_axle.is_finite() || !h_cg.is_finite() {
+                continue;
+            }
+            let h_rc = self.params.roll_center(a * 2).max(0.0).min(h_cg);
+            if h_rc <= 0.0 || track <= 0.0 {
+                continue;
+            }
+            let delta_geom = fy_axle * h_rc / track;
+            // side = -1（左，x<0）/ +1（右，x>0）：右转 Fy>0 时左轮（外侧）
+            // 得到向下 F_w<0 增加轮载，右轮（内侧）得到向上 F_w>0 减少轮载。
+            for j in 0..2 {
+                let i = a * 2 + j;
+                let side = if j == 0 { -1.0 } else { 1.0 };
+                hub_force[i] += side * delta_geom;
+            }
+        }
+
+        // 把（含几何载荷转移后的）轮/车身竖直拆分累加到车体质心六自由度。
+        for i in 0..4 {
+            let body = ground_force[i] - up * hub_force[i];
+            force += body;
+            torque += (self.state.rotation * arms[i]).cross(body) + contact_moment[i];
+        }
+
         // 气动：阻力 + 下压力（∝ v²）
         let v = self.state.velocity;
         let speed_sq = v.length_squared();
@@ -1296,18 +1391,19 @@ impl Vehicle {
             force -= v * (0.5 * AIR_DENSITY * self.params.drag_area_m2 * speed);
         }
         let (k_df_f, k_df_r) = self.params.downforce_k();
-        if speed_sq > 1e-6 {
-            // 按"总下压力 ≤ ratio × 自重"等比缩放（见 DOWNFORCE_MAX_WEIGHT_RATIO）。
-            let total_k = k_df_f + k_df_r;
-            let cap = DOWNFORCE_MAX_WEIGHT_RATIO * self.params.mass_kg * GRAVITY;
-            let raw = total_k * speed_sq;
-            let scale = if raw > cap && raw > 0.0 {
-                cap / raw
-            } else {
-                1.0
-            };
-            let f_df = -up * (k_df_f * speed_sq * scale);
-            let r_df = -up * (k_df_r * speed_sq * scale);
+        let total_k = k_df_f + k_df_r;
+        if speed_sq.is_finite()
+            && speed_sq > 1e-6
+            && total_k.is_finite()
+            && total_k > 0.0
+        {
+            // 总下压力走 `downforce_total_n`：低于 80 m/s 类先验参考上限时
+            // 严格 ∝ v²，超过上限才等比钳住；再按前后系数比例分配。
+            // NaN/Inf 守卫在 `downforce_total_n` 内，前/后分配用比值
+            // 避免 raw=Inf 与 scale=0 相乘产生 NaN。
+            let total_df = self.params.downforce_total_n(speed_sq.sqrt());
+            let f_df = -up * (total_df * (k_df_f / total_k));
+            let r_df = -up * (total_df * (k_df_r / total_k));
             // 下压力作用点沿用 ±wheelbase/2 的对称假设：真实下压力分布
             // 在车身上，并非严格作用在轮轴；改成轮轴位置会改变所有车的
             // 气动配平（45gt 回归测试圈速/离线率都变差），而对 hc06 这类
@@ -1514,8 +1610,8 @@ impl Vehicle {
 /// 路面相对附着系数：TARMAC = 1.0。
 ///
 /// 原始 `grip` **不是** μ（GRAVEL=1.5、ICE=0.56、CONCRETE=0.0 且是墙），
-/// `frictionMultiple` 也不是。这里只取两者的乘积做**相对**形状，绝对值交给轮胎模型。
-/// ICE/SNOW 将来需要显式表（两者算出来仍偏高），那是 M3 的标定活。
+/// `frictionMultiple` 也不是；具体映射（含松散路面饱和，避免砾石比沥青还
+/// 抓）见 [`SurfaceProps::grip_scale`]。
 impl WheelState {
     fn resolve_patch(
         &mut self,
@@ -1578,9 +1674,7 @@ impl WheelState {
 }
 
 fn surface_scale(props: SurfaceProps) -> f32 {
-    let raw = props.grip * props.friction_multiple / 0.6;
-    let shaped = if props.rough { raw * 0.85 } else { raw };
-    shaped.clamp(0.05, 1.3)
+    props.grip_scale()
 }
 
 impl std::fmt::Debug for Vehicle {

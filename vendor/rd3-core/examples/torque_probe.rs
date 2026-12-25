@@ -37,7 +37,8 @@ fn main() {
         if car.curve.is_some() {
             rd3_core::assets::prototype::apply_tire(&mut profile, &entry.car_id);
         }
-        let tire = BrushTire::new(profile);
+        let nominal = params.mass_kg * GRAVITY / 4.0;
+        let tire = BrushTire::new(profile, nominal);
 
         let (axle_load, driven, axle_wheel) = match params.drive {
             DriveLayout::Front => (axle_load(&params, 0), 2.0, 0),
@@ -54,7 +55,6 @@ fn main() {
         let wheel_torque = params.peak_torque_nm * reduction * DRIVETRAIN_EFFICIENCY / driven;
         let radius = params.wheel_radius(axle_wheel).max(0.05);
         let force_total = wheel_torque * driven / radius;
-        let nominal = params.mass_kg * GRAVITY / 4.0;
         let mu = tire.mu_for_load(axle_load, nominal);
         let grip = mu * axle_load;
         let ratio = force_total / grip.max(1.0);

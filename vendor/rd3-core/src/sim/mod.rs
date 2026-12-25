@@ -13,6 +13,7 @@
 
 mod brush;
 mod chassis;
+pub mod clutch;
 mod disc;
 pub use disc::{DiscHit, DiscPatch};
 mod differential;
@@ -24,7 +25,12 @@ mod vehicle;
 
 pub use brush::{BrushTire, TireForce};
 pub use chassis::{ChassisBox, ChassisContact, reduce_chassis_contacts};
-pub use differential::{DiffOutput, Differential};
+pub use clutch::{
+    Clutch, ClutchInput, ClutchOutput, ClutchSpec, ClutchState, engagement_command,
+    engagement_command_for_engine, engine_brake_torque, idle_governor_torque,
+    redline_torque_factor,
+};
+pub use differential::{DiffOutput, Differential, DifferentialState};
 pub use drivetrain::{Drivetrain, DrivetrainDiagnostics};
 pub use thermal::ThermalState;
 pub use tire::nominal_load_n;
@@ -79,6 +85,42 @@ pub trait SurfaceProbe {
     /// 路面属性。默认返回中性柏油，测试用的平板不必实现。
     fn surface(&self, _index: u8) -> SurfaceProps {
         SurfaceProps::default()
+    }
+}
+
+impl SurfaceProps {
+    /// 路面相对附着系数（干沥青 TARMAC = 1.0）。
+    ///
+    /// `surface-map.json` 的 `grip` / `frictionMultiple` 不是实测 μ：
+    /// `frictionHint = 0.9 × frictionMultiple / 0.6 × grip` 只是派生形状，
+    /// 且松散路面 `grip` 会被高估（GRAVEL 的 1.5 比 TARMAC 的 1.0 还高，
+    /// 直接线性相乘会得到比柏油高 30% 的抓地，物理上方向错了）。
+    ///
+    /// 映射规则：
+    /// * 先把 `grip` 钳到 ≤ 1.0（不允许任何路面的形状提示超过干沥青）；
+    /// * 基础比例 `grip * friction_multiple / 0.6`，粗糙路面再× 0.85；
+    /// * 铺装路面（`on_road`）是基准，上限钳到 1.0；
+    /// * 非铺装/松散路面（砾石、草地、泥地…）经过饱和映射
+    ///   `0.70·x/(x+0.20)`：典型泥土/草地 x≈0.5 得 ~0.50，砾石 x≈1.13 得
+    ///   ~0.60，上限渐近 0.70——明显低于干沥青，又不会因一刀切 clamp 把
+    ///   不同松散路面的层次抹平。零抓地表面（墙/混凝土）保留极小值。
+    pub fn grip_scale(self) -> f32 {
+        if !self.grip.is_finite() || !self.friction_multiple.is_finite() {
+            return 0.0;
+        }
+        if self.grip <= 0.0 || self.friction_multiple <= 0.0 {
+            return 0.05;
+        }
+        let grip = self.grip.min(1.0);
+        let base = grip * self.friction_multiple / 0.6;
+        let shaped = if self.rough { base * 0.85 } else { base };
+        let mapped = if self.on_road {
+            shaped
+        } else {
+            // 饱和映射：松散路面显著低于沥青，且对 `grip` 的高估不再线性放大。
+            0.70 * shaped / (shaped + 0.20)
+        };
+        mapped.clamp(0.05, 1.0)
     }
 }
 

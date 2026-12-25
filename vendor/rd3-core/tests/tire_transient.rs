@@ -241,6 +241,11 @@ fn light_load_keeps_load_sensitivity() {
     // 覆盖真正的峰值；同时记录该峰值对应的实际轮载。
     for step in 1..=32 {
         let angle = step as f32 * 0.25;
+        // 每个侧偏角都重置到同一低载高度：`rig` 只重置车辆状态到调用瞬间，
+        // 不重置累计的垂向阻尼状态；不重置的话载荷会随扫描角度漂移
+        // （更强的载荷敏感 k 会放大这一测试夹具误差）。这里是固定载荷峰值
+        // 测量，不是物理改动。
+        v.place(Vec3::Y * height, 0.0);
         let (fz, fy, ..) = rig(&mut v, angle, 250);
         let ratio = -fy / fz;
         if ratio > best {

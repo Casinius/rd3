@@ -109,17 +109,20 @@ impl TireClass {
 
     /// 载荷敏感指数：`μ_eff = μ_peak · (Fz/Fz_nom)^-k`。
     ///
-    /// 越大 → 越容易"载荷转移过多导致总抓地下降"。光头胎的载荷敏感性高于街胎
-    /// （胎面宽、压力分布更均匀反而对超载更敏感）。
+    /// 越大 → 越容易“载荷转移过多导致总抓地下降”。真实轮胎 k 约 0.15–0.25
+    /// （光头胎/越野大胎胎面宽、压力分布更均匀反而对超载更敏感）。
+    /// 旧值 0.05–0.11 明显偏低，会让载荷转移后的总侧向抓地偏高。
+    /// 注意：静态载荷处仍有 `μ_eff = μ_peak`；提高 k 会改变 skidpad/制动
+    /// 对载荷转移的敏感度，**不要**再用改 `μ_peak`/`lat_mu_scale` 去抵消。
     pub fn load_sensitivity(self) -> f32 {
         match self {
-            TireClass::Slick => 0.11,
-            TireClass::SemiSlick => 0.09,
-            TireClass::PerformanceStreet => 0.07,
-            TireClass::Street => 0.06,
-            TireClass::Rally => 0.08,
-            TireClass::OffRoad => 0.10,
-            TireClass::Small => 0.05,
+            TireClass::Slick => 0.20,
+            TireClass::SemiSlick => 0.18,
+            TireClass::PerformanceStreet => 0.16,
+            TireClass::Street => 0.14,
+            TireClass::Rally => 0.18,
+            TireClass::OffRoad => 0.22,
+            TireClass::Small => 0.10,
         }
     }
 
@@ -143,6 +146,12 @@ impl TireClass {
     /// 用定速慢打方向的 skidpad（`examples/proto_bench`）对三台有实测
     /// skidpad 数据的车做三角定位：0.90 时 hc06 1.02 / hs2k 0.93 /
     /// jtra 0.92，与实车 1.02 / 0.92 / 0.92 全部吻合；0.95 则系统性高 5%。
+    ///
+    /// 注意：这组数字是在旧的低载荷敏感指数（k ≈ 0.05–0.11）下标定的。
+    /// 后来 `load_sensitivity` 提高至真实量级（0.10–0.22）后，
+    /// skidpad/制动会因载荷转移重分布产生漂移（见本轮标定报告）；
+    /// 故意**不用**改 `mu_peak` 或这里的 `lat_mu_scale` 去抵消，保留此表为
+    /// 历史基准，后续如有需要应重新做三角定位。
     pub fn lat_mu_scale(self) -> f32 {
         match self {
             TireClass::Slick => 0.94,

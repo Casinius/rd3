@@ -5,7 +5,7 @@ use rd3_core::sim::BrushTire;
 use rd3_core::tire_profile::build_profile;
 
 fn curve(car_id: &str, v: f32) -> Vec<(f32, f32)> {
-    let t = BrushTire::new(build_profile(car_id, None));
+    let t = BrushTire::new(build_profile(car_id, None), 3500.0);
     (0..=400)
         .map(|i| {
             let s = i as f32 * 0.03; // 滑移速度 0..12 m/s（30 m/s 车速下到 40% 滑移率）
@@ -86,7 +86,7 @@ fn slick_vs_street_vs_offroad_grip_ordering() {
 #[test]
 fn combined_slip_eats_longitudinal_grip() {
     // 刷子模型的核心：转向时纵向能力必然下降（摩擦圆）
-    let t = BrushTire::new(build_profile("45gt", None));
+    let t = BrushTire::new(build_profile("45gt", None), 3500.0);
     let straight = t.force(2.0, 0.0, 30.0, 4000.0, 1.0, 3500.0);
     let turning = t.force(2.0, 1.5, 30.0, 4000.0, 1.0, 3500.0);
     println!(
@@ -128,7 +128,7 @@ fn normalized_shape_peaks_at_one_before_full_slip() {
     // 归一化后峰值必须正好是 1.0（μ_peak 即实际峰值抓地），
     // 且峰值要落在全滑移（φ=1）之前。
     for id in ["90gp", "bgtx", "4wdr", "msv0", "bamo", "doff", "goka"] {
-        let t = BrushTire::new(build_profile(id, None));
+        let t = BrushTire::new(build_profile(id, None), 3500.0);
         let peak = t.normalized_shape(t.shape_peak_phi);
         println!(
             "{id}: φ_peak={:.3} shape(φ_peak)={:.4}",
@@ -150,7 +150,7 @@ fn normalized_shape_peaks_at_one_before_full_slip() {
 fn static_kinetic_ratio_is_physical() {
     // μ_static / μ_kinetic：峰值与「峰值后 1.9×φ」的力之比，真实轮胎 1.05–1.6。
     for id in ["90gp", "bgtx", "4wdr", "msv0", "bamo", "doff", "goka"] {
-        let t = BrushTire::new(build_profile(id, None));
+        let t = BrushTire::new(build_profile(id, None), 3500.0);
         let peak = t.normalized_shape(t.shape_peak_phi);
         let slide_phi = (t.shape_peak_phi * 1.9).max(1.1);
         let slide = t.normalized_shape(slide_phi);
@@ -168,7 +168,7 @@ fn static_kinetic_ratio_is_physical() {
 }
 
 fn tire(id: &str) -> BrushTire {
-    BrushTire::new(build_profile(id, None))
+    BrushTire::new(build_profile(id, None), 3500.0)
 }
 
 #[test]
@@ -236,4 +236,84 @@ fn self_aligning_moment_fades_at_full_slide() {
     let f = t.force(0.0, 20.0, 30.0, 3000.0, 1.0, 3000.0);
     assert!(f.phi > 1.0, "应已全滑移: φ={}", f.phi);
     assert!(f.mz.abs() < 1e-6, "全滑移 Mz 应趋零: {f:?}");
+}
+
+#[test]
+fn peak_slip_ratio_is_consistent_across_nominal_loads() {
+    // 同一个 nominal 基准必须贯穿刚度反解、μ 载荷敏感、印迹长度、峰值滑移率：
+    // 任意 nominal 下，fz=nominal 处 σ_sl = 1/Cx，故峰值滑移 =
+    // shape_peak_phi / Cx（设计值），且不随 nominal 改变。
+    for id in ["45gt", "msv0", "doff"] {
+        let profile = build_profile(id, None);
+        let cx = profile.brush_stiffness_long.max(1.0);
+        let mut design: Option<f32> = None;
+        for nominal in [2450.0f32, 3500.0, 3800.0] {
+            let t = BrushTire::new(profile, nominal);
+            let peak = t.peak_slip_ratio(nominal, nominal);
+            let want = t.shape_peak_phi / cx;
+            assert!(
+                (peak - want).abs() < want * 1e-4,
+                "{id} nominal={nominal}: peak_slip={peak} 应≈设计值 {want}"
+            );
+            // 与 1/Cx 的关系也保持固定（差一个形状峰值因子）。
+            assert!(
+                (peak * cx / t.shape_peak_phi - 1.0).abs() < 1e-4,
+                "{id} nominal={nominal}: peak*Cx/phi_peak 应为 1"
+            );
+            // 印迹半长在名义载荷处等于 a0；μ 在名义载荷处等于 μ_peak。
+            assert!(
+                (t.contact_half_length_at(nominal, nominal) - t.contact_half_length_m).abs()
+                    < 1e-6
+            );
+            assert!((t.mu_for_load(nominal, nominal) - profile.mu_peak).abs() < 1e-6);
+            // 侧向峰值滑移本身的基准：饱和侧向力应为有限正值（形状/μ
+            // 归一化不随 nominal 漂移由上面的 contact/mu 检查覆盖）。
+            let f_lat = t
+                .force_cambermed(0.0, 1e5, 30.0, nominal, 1.0, nominal, 0.0)
+                .fy
+                .abs();
+            assert!(f_lat.is_finite() && f_lat > 0.0);
+            if let Some(d) = design {
+                assert!((peak - d).abs() < d * 1e-5);
+            } else {
+                design = Some(peak);
+            }
+        }
+        assert!(design.is_some());
+    }
+}
+
+#[test]
+fn negative_camber_raises_and_positive_camber_lowers_lateral_mu() {
+    let t = BrushTire::new(build_profile("45gt", None), 3500.0);
+    let (fz, nominal) = (3500.0, 3500.0);
+    let fy = |camber: f32| {
+        t.force_cambermed(0.0, 50.0, 30.0, fz, 1.0, nominal, camber)
+            .fy
+            .abs()
+    };
+    let zero = fy(0.0);
+    let neg = fy(-0.05);
+    let pos = fy(0.05);
+    println!("lat force @camber -0.05/0/+0.05: {neg:.1} / {zero:.1} / {pos:.1}");
+    assert!(
+        neg > zero * 1.005,
+        "负 camber 应抬高侧向峰值: {neg} vs {zero}"
+    );
+    assert!(
+        pos < zero * 0.995,
+        "正 camber 应惩罚侧向峰值: {pos} vs {zero}"
+    );
+    assert!(neg > zero && zero > pos);
+
+    // 组合裁剪必须与滑移力使用同一 camber 修正的侧向上限。
+    let clip = |camber: f32| {
+        t.clip_combined_cambermed(0.0, 1.0e6, fz, 1.0, nominal, camber)
+            .1
+    };
+    let (cn, cz, cp) = (clip(-0.05), clip(0.0), clip(0.05));
+    assert!(
+        cn > cz && cz > cp,
+        "clip_combined_cambermed 也应体现正/负 camber 差异: {cn}/{cz}/{cp}"
+    );
 }
