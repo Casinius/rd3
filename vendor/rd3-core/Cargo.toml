@@ -1,0 +1,17 @@
+[package]
+name = "rd3-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RD3 simulation core: asset manifests, collision queries, vehicle dynamics, telemetry. No renderer, no Bevy."
+
+[dependencies]
+glam.workspace = true
+parry3d = "0.31.1"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[[bin]]
+name = "rd3-probe"
+path = "src/bin/rd3-probe.rs"

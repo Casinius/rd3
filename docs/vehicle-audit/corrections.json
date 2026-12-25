@@ -1,0 +1,312 @@
+{
+  "schema_version": 1,
+  "status": "recommendations only; audit author did not apply runtime or asset changes",
+  "baseline": "effective-baked.json was compiled from the source before the parent agent's hs2k/hnsx geometry correction",
+  "unit_policy": "SI; suspension motion ratio means spring displacement / wheel displacement; wheel rate = spring element rate * motion_ratio^2; no road-wheel lock inferred solely from steering-wheel turns",
+  "safe_structural_corrections": [
+    {
+      "car_ids": [
+        "hs2k"
+      ],
+      "field": "front_and_rear_linkage_geometry",
+      "old": [
+        "MacPherson",
+        "MultiLink"
+      ],
+      "proposed": [
+        "DoubleWishbone",
+        "DoubleWishbone"
+      ],
+      "real_spring_architecture": "coil-over spring/damper; retaining the existing progressive mathematical curve is not an OEM spring calibration",
+      "scope": "stock AP1 and AP2 S2000 share this architecture; no evidence of a suspension-type-changing race conversion in the asset label",
+      "sources": [
+        {
+          "id": "S2000-AP2",
+          "url": "https://hondanews.com/en-US/releases/release-edd28b30f52d7f29f285b3004c34c4b3-2004-honda-s2000-specifications",
+          "quote": "Front Suspension | Independent In-Wheel Double Wishbone & Coil Springs; Rear Suspension | Independent In-Wheel Double Wishbone & Coil Springs",
+          "retrieval": "full extraction saved at sources/honda-s2000-2004.md"
+        },
+        {
+          "id": "S2000-AP1",
+          "url": "https://hondanews.com/en-US/releases/release-242ffd5358bd8e8b692fdf004c34c870-honda-s2000-chassis",
+          "quote": "The 4-wheel, double wishbone suspension system used on the S2000 ... upper and lower wishbone arms at each wheel, with coil-over spring/ damper units and anti-roll bars.",
+          "retrieval": "search-returned original article excerpt, dated 2001-02-22; full extraction unavailable after quota exhaustion"
+        }
+      ],
+      "confidence": "high for architecture; exact AP1/AP2 identity unknown",
+      "implementation_boundary": "constructor-time geometry override before rest-length construction; do not infer new hardpoints, motion ratios, spring rates, damping, travel or mass"
+    },
+    {
+      "car_ids": [
+        "hnsx"
+      ],
+      "field": "front_and_rear_linkage_geometry",
+      "old": [
+        "MacPherson",
+        "MultiLink"
+      ],
+      "proposed": [
+        "DoubleWishbone",
+        "DoubleWishbone"
+      ],
+      "real_spring_architecture": "coil-over spring/damper",
+      "scope": "first-generation NSX family, asset NSX; exact market, year and coupe/NSX-T variant unresolved; not applicable to later hybrid NSX",
+      "sources": [
+        {
+          "id": "NSX-2005",
+          "url": "https://hondanews.com/en-US/releases/release-1fdf9c06789eb65adc31ea004c34c37e-2005-acura-nsx-specifications",
+          "quote": "Front Suspension: Independent, all-aluminum, double-wishbone with coil springs, stabilizer bar and compliance pivot; Rear Suspension: Independent, all-aluminum, double-wishbone with coil springs and stabilizer bar",
+          "retrieval": "full extraction saved at sources/acura-nsx-2005-specs.md"
+        },
+        {
+          "id": "NSX-2005-CHASSIS",
+          "url": "https://hondanews.com/en-US/releases/release-6cf8392dea8b565e8b13ee004c34c37e-2005-acura-nsx-introduction",
+          "quote": "The basic configuration ... upper and lower control arm (or double-wishbone) design with a coil-over shock absorber and stabilizer bar front and rear.",
+          "retrieval": "full extraction saved at sources/acura-nsx-2005-chassis.md"
+        }
+      ],
+      "confidence": "high for architecture; not an exact numeric calibration",
+      "implementation_boundary": "constructor-time geometry override only; retaining class-based progressive rate is an explicit prior, not measured NSX spring data"
+    }
+  ],
+  "stock_dimension_targets_not_yet_applied": [
+    {
+      "car_ids": [
+        "hs2k"
+      ],
+      "identity_requirement": "stock S2000 AP1 or AP2 wheelbase; validate that this TRACK asset has not relocated axles",
+      "field": "wheelbase_m",
+      "old_effective": 2.6000001430511475,
+      "proposed": 2.4,
+      "original_values": [
+        "AP1: ホイールベース（m）2.400",
+        "AP2: ホイールベース（m）2.400"
+      ],
+      "sources": [
+        "https://www.honda.co.jp/auto-archive/s2000/2003/shogen.html",
+        "https://www.honda.co.jp/auto-archive/s2000/2007/shogen.html"
+      ],
+      "conversion": "none; OEM values already in m. US rounded 94.5 in = 2.4003 m corroborates but is not a more precise 2.400300 m target.",
+      "confidence": "high for stock AP1/AP2; medium applicability until track variant checked",
+      "retrieval": "original Honda tables in search results; full extraction blocked by exhausted extraction quota",
+      "runtime_gate": "update physical axle z and wheelbase coherently; do not modify render geometry or source assets; current geometry-derived placement is not real homologated geometry"
+    },
+    {
+      "car_ids": [
+        "hs2k"
+      ],
+      "identity_requirement": "stock Japanese AP1/AP2; widened or racing track conversion not proven",
+      "fields": [
+        "track_front_m",
+        "track_rear_m"
+      ],
+      "old_effective": [
+        1.75,
+        1.68875
+      ],
+      "proposed": [
+        1.47,
+        1.51
+      ],
+      "original_values": [
+        "AP1 トレッド（m）前1.470 後1.510",
+        "AP2 トレッド（m）前1.470 後1.510"
+      ],
+      "sources": [
+        "https://www.honda.co.jp/auto-archive/s2000/2003/shogen.html",
+        "https://www.honda.co.jp/auto-archive/s2000/2007/shogen.html"
+      ],
+      "conversion": "values are full tracks; half_track targets would be 0.735 and 0.755 m, not 1.47 and 1.51",
+      "confidence": "high stock specification, conditional asset applicability",
+      "retrieval": "search excerpts; full extraction quota exhausted",
+      "runtime_gate": "must explicitly bypass geometry half-width clamp if selecting a stock-real-physics mode; distinguish visual mesh placement from real track targets"
+    }
+  ],
+  "conditional_numeric_profiles_do_not_auto_apply": [
+    {
+      "car_ids": [
+        "hs2k"
+      ],
+      "version": "2004 US F22C1 S2000 AP2",
+      "source": "https://hondanews.com/en-US/releases/release-edd28b30f52d7f29f285b3004c34c4b3-2004-honda-s2000-specifications",
+      "source_file": "sources/honda-s2000-2004.md",
+      "values": {
+        "steering_wheel_lock_to_lock_turns": 2.6,
+        "steering_ratio": 14.9,
+        "turning_diameter_m": 10.78992,
+        "mass_kg_converted": 1285.93436895,
+        "front_weight_fraction_spec_table": 0.49,
+        "front_weight_fraction_chassis_prose": 0.5,
+        "front_static_camber_rad": -0.008726646259971648,
+        "rear_static_camber_rad": -0.026179938779914945
+      },
+      "original_values": {
+        "turning_diameter": "35.4 ft., at wheel center",
+        "mass": "2835 lb curb weight",
+        "weight_split_spec_table": "49 / 51",
+        "weight_split_chassis_prose": "50/50(front/rear)",
+        "camber": "front -0°30′, rear -1°30′"
+      },
+      "conversions": [
+        "35.4 * 0.3048 = 10.78992 m; keep wheel-center convention",
+        "2835 * 0.45359237 = 1285.93436895 kg (do not treat rounded pounds as exact mass)",
+        "-0.5 * pi/180 and -1.5 * pi/180"
+      ],
+      "conflicts": "Same-manufacturer 2004 chassis prose says 50/50 and front track 57.8 in; numeric specification says 49/51 and 57.9 in. Do not declare either as measured universal truth. Existing prototype bias 0.52 is unsupported. RESOLVED 2026-12-25: the 2001 AP1 US spec table also lists 49/51, matching AP2 (sources/honda-s2000-2001.md) - front_weight_bias landed as 0.49 in vendor/rd3-core/data/prototypes.json; '50/50' stays chassis-release marketing prose. The 57.8 vs 57.9 in front-track discrepancy remains unresolved.",
+      "confidence": "high published values; no proven applicability to hs2k's exact model year/market/track version",
+      "chassis_source": "https://hondanews.com/en-US/releases/2004-honda-s2000-chassis",
+      "road_wheel_lock_inner_deg": null,
+      "road_wheel_lock_outer_deg": null,
+      "max_steer_equivalent_rad": null
+    },
+    {
+      "car_ids": [
+        "hs2k"
+      ],
+      "version": "2001 US AP1; Japanese AP1 standard/type V differ",
+      "source": "https://hondanews.com/en-US/honda-automobiles/releases/release-1731f2d3f03cd0ad1cb963004c34c89c-2001-honda-s2000-specifications",
+      "values": {
+        "steering_wheel_lock_to_lock_turns": 2.4,
+        "steering_ratio": 13.8,
+        "turning_diameter_wheel_center_m": 10.78992
+      },
+      "japanese_type_v_lock_to_lock_turns": 1.4,
+      "type_v_source": "https://www.honda.co.jp/auto-archive/s2000/2003/shogen.html",
+      "confidence": "high published value, exact hs2k market/type not established",
+      "road_wheel_lock_inner_deg": null,
+      "road_wheel_lock_outer_deg": null,
+      "max_steer_equivalent_rad": null
+    },
+    {
+      "car_ids": [
+        "hnsx"
+      ],
+      "version": "2005 US Acura NSX/NSX-T, do not mix with all NSX variants",
+      "source": "https://hondanews.com/en-US/releases/release-1fdf9c06789eb65adc31ea004c34c37e-2005-acura-nsx-specifications",
+      "source_file": "sources/acura-nsx-2005-specs.md",
+      "values": {
+        "steering_ratio": 18.6,
+        "steering_wheel_lock_to_lock_turns": 3.24,
+        "turning_diameter_curb_to_curb_m_converted": 11.61288,
+        "wheelbase_m": 2.53,
+        "track_front_m": 1.51,
+        "track_rear_m": 1.54,
+        "curb_mass_kg_6mt": 1430,
+        "curb_mass_kg_4at": 1450,
+        "front_weight_fraction": 0.4
+      },
+      "original_values": {
+        "turning_circle": "38.1 ft (11.6 m), curb to curb",
+        "wheelbase": "99.6 in (2530 mm)",
+        "track": "59.5 in (1510 mm) / 60.7 in (1540 mm)",
+        "curb_weight": "3153 lb (1430 kg) 6MT / 3197 lb (1450 kg) 4AT",
+        "weight_split": "40 / 60"
+      },
+      "conversion": "38.1 * 0.3048 = 11.61288 m; source rounds metric value to 11.6 m; mm / 1000",
+      "confidence": "high for stated year/market; NA1/NA2 generation of the asset undeterminable, so mass/fraction/rear-track stay conditional",
+      "note": "Current hnsx effective wheelbase 2.500000 m, track 1.810/1.747 m, mass 1385 kg, front fraction 0.50. These OEM values are conditional targets, not proven for the specific asset. Existing static front fraction 0.50 disagrees with OEM 0.40.",
+      "road_wheel_lock_inner_deg": null,
+      "road_wheel_lock_outer_deg": null,
+      "max_steer_equivalent_rad": null,
+      "identity_check": {
+        "nsx_r": "excluded 2026-12-24: trim 'Standard', mesh has no structure above y~1.0 m at the rear (NSX-R wing would top ~1.2 m), CSV mass 1385 kg matches neither 1230 (NA1-R) nor 1350 (NA2-R) kg",
+        "generation": "undeterminable: (a) light-panel vertices flush with surrounding deck across z 1.55-1.95 m, pop-up recess vs fixed-housing protrusion indistinguishable at ~2 cm facet precision (6713-vertex mesh); (b) engine CSV fields fleet-generic, reference 'Alfa147', 8000 rpm limiter and 858.7 rad/s cap are fleet-wide constants (doff identical); (c) mass 1385 kg fits NA1 MT ~1350-1380 kg better than NA2 1430/1440 kg; era convention (2006 game, cf. hc06->EP3) points to NA2 but contradicts the mass",
+        "decision": "curb mass 1430/1450 kg, front fraction 0.40 and rear track 1.54 m remain conditional and are NOT applied; CSV mass 1385 kg / front fraction 0.50 retained; landed wheelbase 2.53 m and front track 1.51 m are identical across 1991/1997/2005 OEM pages and unaffected; landed rear track keeps 1991/1997 1.53 m (10 mm delta documented); steering stays conditional, CSV sin(20 deg) is the fleet-wide integer-degree defect, not replaced by per-wheel limits"
+      }
+    },
+    {
+      "car_ids": [
+        "doff"
+      ],
+      "version": "1997-10 Japanese road homologation E-V55W Pajero Evolution 5MT; NOT automatically Dakar competition Pajero",
+      "source": "https://gazoo.com/catalog/maker/MITSUBISHI/PAJERO/199101/4004226/",
+      "source_file": "sources/pajero-evolution-1997-catalog.md",
+      "values": {
+        "mass_kg": 1970,
+        "wheelbase_m": 2.42,
+        "track_front_m": 1.59,
+        "track_rear_m": 1.59,
+        "minimum_turning_radius_m": 5.3,
+        "turning_diameter_m_arithmetic": 10.6,
+        "front_geometry": "double_wishbone_coil_independent",
+        "rear_geometry": "multi_link_double_wishbone_coil_independent"
+      },
+      "original_values": {
+        "wheelbase": "2420mm",
+        "tracks": "1590/1590mm",
+        "mass": "1970kg",
+        "turning_radius": "5.3m"
+      },
+      "conversion": "mm / 1000; radius * 2 for arithmetic diameter only, original path convention not explicit",
+      "confidence": "medium: reputable Toyota-hosted third-party catalog, not Mitsubishi original; road vs race mismatch unresolved",
+      "road_wheel_lock_inner_deg": null,
+      "road_wheel_lock_outer_deg": null,
+      "max_steer_equivalent_rad": null
+    },
+    {
+      "car_ids": [
+        "fpau",
+        "msv4"
+      ],
+      "version": "Formula Palmer Audi 2010 series car; older version compatibility must be established",
+      "source": "https://web.archive.org/web/20110711020816/http:/www.formulapalmeraudi.com/about-fpa/car.aspx",
+      "source_file": "sources/fpa-2010.md",
+      "values": {
+        "dry_mass_kg": 530,
+        "wheelbase_m": 2.667,
+        "track_front_m": 1.473,
+        "track_rear_m": 1.447
+      },
+      "original_values": {
+        "dry_mass": "530 kg",
+        "wheelbase": "2667 mm",
+        "front_track": "1473 mm",
+        "rear_track": "1447 mm"
+      },
+      "conversion": "dimensions mm / 1000; dry mass is NOT curb/in-race mass",
+      "confidence": "high for archived 2010 series publication, conditional compatibility with 2005-era game",
+      "steering_lock_equivalent_deg_current": 8.62692642211914,
+      "road_wheel_lock_inner_deg": null,
+      "road_wheel_lock_outer_deg": null,
+      "steering_wheel_lock_to_lock_turns": null,
+      "steering_ratio": null,
+      "max_steer_equivalent_rad": null
+    }
+  ],
+  "rejected_unconditional_overrides": [
+    {
+      "car_ids": [
+        "45gt"
+      ],
+      "reason": "Superseded (dims+mass only) 2026-12-25: the official Mercedes public-archive technical data page for the streamlined W196 R (1954) applies to the asset - baked 196.glb is the enclosed-wheel streamliner variant (skirted body, front-wheel bulge, no open arches). tuning.rs stock_axles override 2.35 m (axle z +/-1.175) and half tracks 0.665/0.674 m (official 1330/1348 mm); stock_mass 829 kg (ready-for-operation, no weight formula existed; CSV 890 is 7.3% high). Mesh cross-checks: length 4.336 <-> 4360 mm, body half width 0.841 <-> 1680 mm, windscreen top 1.008 <-> 1020 mm, disc radius 0.3775 <-> rear 7.00-16 (0.378). The CSV half track 0.885 exceeds the body half width on an enclosed streamliner while 0.665+0.1255=0.79 stays inside the skirts. The rear-topology part of the original reason stands: the low-pivot single-joint swing axle has no compatible implemented geometry, so no relabel to DoubleWishbone; the 1955 open-wheel wheelbases 2210/2150 mm do not apply to the streamliner. Steering lock override stays rejected (worm-and-sector, no published lock; CSV sin 15 deg is the fleet integer-degree pattern). Torque 550/620 Nm vs official ~294 Nm rated is an engine-profile target for prototypes.json, not landed here.",
+      "source": "docs/vehicle-audit/sources/mercedes-w196-1954-techdata.md",
+      "retrieval": "Mercedes public-archive technical data page (R_TECH_DATA group) extracted in full; original URL https://mercedes-benz-publicarchive.com/marsClassic/en/instance/ko/Mercedes-Benz-W-196-R-streamlined-racing-car-1954.xhtml?grp=R_TECH_DATA&oid=6873"
+    },
+    {
+      "car_ids": [
+        "hc06"
+      ],
+      "reason": "Existing 2022 FL5 prototype is not independently matched to asset Current Civic / HC2; do not transplant FL5 mass, torque, steering or suspension. Need identify actual era/market/model."
+    },
+    {
+      "car_ids": [
+        "jtra",
+        "msv3"
+      ],
+      "reason": "Superseded (dims/topology only) 2026-12-24: jtra and msv3 share one NIS.glb (identical vertex hash) and one active simMech table, so the two ids land one stock car: 2007 Nissan 350Z NISMO. Wheelbase 104.3 in = 2649.2 mm and front/rear track 60.5/60.9 in landed in tuning.rs stock_axles (rear 60.9 Edmunds+carspecs vs 60.6 velocityjournal, majority taken, 7.7 mm delta recorded); front+rear MultiLink topology override in sim/suspension/mod.rs (Nissan 2007 press kit 'independent multi-link suspension', Edmunds, velocityjournal). Mass stays on the existing 1520 kg prototype, now confirmed by curb 3352 lb = 1520.9 kg. Steering lock override stays rejected: turning circle 35.4 ft implies outer ~23.3 deg / inner ~29.8 deg vs effective sin(20 deg) = 20 deg, the known fleet integer-degree sin() defect, so runtime value kept and this conditional interval recorded instead. Torque/mass/steering limit profile still not independently matched to a Nismo race conversion.",
+      "source": "docs/vehicle-audit/sources/nissan-350z-nismo-search.md",
+      "retrieval": "velocityjournal 2007 350Z NISMO config table extracted in full; Edmunds pages blocked by anti-scraping, snippets only"
+    },
+    {
+      "car_ids": [
+        "nicp",
+        "v8hp",
+        "v8su"
+      ],
+      "reason": "Investigation concluded 2026-12-25, no override possible: the assets are fictional 'TRACK PRO SIM' cars, not homologated racers, so no real-world truth exists to land. Mesh: 7 GLBs are 7 independent geometries (POSITION hashes eb13893e/c2c56b47/300c9a28/247a8d5c/20d8d091/0a82661e/463672b8), all with origin-centred runtime-placed wheel discs (r 0.335-0.34 m) so axle positions are not mesh-measurable; Ford-named v8hp carries a Holden-shaped CVY body - the ids are not per-real-car. Sim wheelbases 2.900/3.000 m match neither the road donors (VY sedan 2788 mm, BA sedan 2829-2921 mm, Wikipedia) nor any retrieved Blueprint figure; sim masses 1590/1795 kg sit at/above the road-kerb tops (VY 1522-1590, BA 1620-1740) while a real Project Blueprint VY Supercar (PE041) ran 1355 kg dry - no single identity explains both wheelbase and mass. Blueprint facts confirmed: double-wishbone coil-over front for both makes, mandated pick-up points/wheelbase/track, 1355 kg dry (Auto Action PE041 feature); four-link live rear with Watts linkage (CAR magazine 2004, excerpt only). Keep prototype road-donor values as fictional-car priors; do not relabel MacPherson/MultiLink topology as race truth.",
+      "source": "docs/vehicle-audit/sources/v8supercar-vy-ba-search.md",
+      "retrieval": "Wikipedia VY/BA infoboxes and Auto Action PE041 article extracted in full; CAR magazine 2004-04-12 article extraction failed (search excerpt only); original carmag URL https://www.carmag.co.za/motorsport-news-blog/the-anatomy-of-an-australian-v8-supercar/"
+    }
+  ],
+  "unfilled_for_every_vehicle": "OEM wheel rates, validated motion ratios, damper force-velocity curves, bump/droop limits, unsprung masses and actual inner/outer steering lock remain unknown unless explicitly supplied above. No inferred category values are real-data replacements."
+}

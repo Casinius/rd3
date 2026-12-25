@@ -1,0 +1,11 @@
+[package]
+name = "rd3-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rd3-core = { path = "../vendor/rd3-core" }

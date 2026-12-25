@@ -1,0 +1,9 @@
+/build/
+/.xmake/
+/target/
+/baked/
+/assets/rd3/baked
+/assets/rd3/decompiled
+*.log
+/imgui.ini
+/.tmp/
