@@ -693,6 +693,7 @@ private:
     void ResetCameraRig()
     {
         cameraInitialized_ = false;
+        cameraAnchor_ = Vector3::ZERO;
         cameraAzimuth_ = 0.0f;
         smoothedCameraSpeed_ = 0.0f;
         lookBackAngle_ = 0.0f;
@@ -774,25 +775,52 @@ private:
         const Rd3Snapshot& state, float dt)
     {
         constexpr float pi = 3.14159265358979323846f;
+        constexpr float yawDeadZone = 4.0f * pi / 180.0f;
         const float safeDt = std::isfinite(dt) ? std::clamp(dt, 0.0f, 0.1f) : 0.0f;
         const Vector3 forward = (carRotation * Vector3::FORWARD).Normalized();
-        const float yaw = std::atan2(forward.x_, forward.z_);
-        // The bridge already exposes world-space velocity. Use it directly so a
-        // catch-up frame cannot inflate camera speed by dividing displacement by
-        // the clamped camera timestep.
-        const Vector3 velocity(state.velocity[0], state.velocity[1], state.velocity[2]);
+        const Vector3 planarForward = Vector3(forward.x_, 0.0f, forward.z_).Normalized();
+        const float yaw = std::atan2(planarForward.x_, planarForward.z_);
+
+        // The physics COM carries suspension/road vertical bounce directly. If the
+        // camera copies it rigidly, the whole world shakes; if the car does too,
+        // road vibration cancels out. Keep a filtered anchor for the camera rig
+        // and cancel its horizontal lag along the view direction, so the fixed
+        // chase distance is preserved while vertical and lateral motion remain
+        // readable relative to the frame.
+        const Vector3 velocity(state.velocity[0], 0.0f, state.velocity[2]);
         const float rawSpeed = std::min(velocity.Length(), 150.0f);
         smoothedCameraSpeed_ += (rawSpeed - smoothedCameraSpeed_) * ExpSmoothing(6.0f, safeDt);
         const float speedNorm = std::clamp(smoothedCameraSpeed_ / 60.0f, 0.0f, 1.0f);
-        const bool moving = velocity.Length() > 0.5f;
-        const bool reversing = velocity.DotProduct(forward) < 0.0f;
+        const bool moving = rawSpeed > 0.5f;
+        const bool reversing = velocity.DotProduct(planarForward) < 0.0f;
         const float heading = moving ? std::atan2(velocity.x_, velocity.z_) : yaw;
         const float blend = moving && !reversing ? std::clamp((smoothedCameraSpeed_ - 1.5f) / 6.0f, 0.0f, 1.0f) : 0.0f;
         const float targetAzimuth = yaw + AngleDelta(yaw, heading) * blend;
+
         if (!cameraInitialized_)
+        {
             cameraAzimuth_ = yaw;
+            cameraAnchor_ = carPosition;
+        }
         else
-            cameraAzimuth_ += AngleDelta(cameraAzimuth_, targetAzimuth) * ExpSmoothing(3.0f + 2.6f * speedNorm, safeDt);
+        {
+            if ((carPosition - cameraAnchor_).Length() > 15.0f)
+                cameraAnchor_ = carPosition;
+            cameraAnchor_.x_ += (carPosition.x_ - cameraAnchor_.x_) * ExpSmoothing(16.0f, safeDt);
+            cameraAnchor_.y_ += (carPosition.y_ - cameraAnchor_.y_) * ExpSmoothing(3.0f, safeDt);
+            cameraAnchor_.z_ += (carPosition.z_ - cameraAnchor_.z_) * ExpSmoothing(16.0f, safeDt);
+
+            // Hold azimuth inside a soft dead zone; only pull back toward the
+            // travel heading once the rig is clearly off-axis. A hard latch/snap
+            // would introduce a sawtooth recenter pulse.
+            const float yawError = AngleDelta(cameraAzimuth_, targetAzimuth);
+            if (std::abs(yawError) > yawDeadZone)
+            {
+                const float excess = yawError - std::copysign(yawDeadZone, yawError);
+                const float recenterRate = 5.0f + 3.0f * speedNorm;
+                cameraAzimuth_ += excess * ExpSmoothing(recenterRate, safeDt);
+            }
+        }
 
         float back = 6.0f;
         float up = 2.2f;
@@ -811,22 +839,24 @@ private:
         lookBackAngle_ += std::clamp(targetLookBack - lookBackAngle_, -3.0f * safeDt, 3.0f * safeDt);
         const float azimuth = cameraAzimuth_ + lookBackAngle_;
         const Vector3 viewForward(std::sin(azimuth), 0.0f, std::cos(azimuth));
+
+        // Re-anchor the rig's longitudinal position to the car along the view
+        // direction. This cancels horizontal filter lag (which would otherwise
+        // change the apparent chase distance with speed) without feeding the
+        // raw vertical bounce back into camera pitch.
+        const Vector3 anchorToCar = carPosition - cameraAnchor_;
+        const Vector3 viewBase = cameraAnchor_ + viewForward * anchorToCar.DotProduct(viewForward);
         up += 0.12f * speedNorm;
-        const Vector3 desiredPosition = carPosition + Vector3::UP * up - viewForward * back;
-        const Vector3 targetLook = carPosition + viewForward * (0.5f + 5.0f * speedNorm);
-        if (!cameraInitialized_)
-        {
-            cameraNode_->SetPosition(desiredPosition);
-            smoothedLook_ = targetLook;
-            cameraInitialized_ = true;
-        }
-        else
-        {
-            cameraNode_->SetPosition(desiredPosition);
-            smoothedLook_ += (targetLook - smoothedLook_) * ExpSmoothing(10.0f, safeDt);
-        }
-        cameraNode_->LookAt(smoothedLook_);
+        const Vector3 desiredPosition = viewBase + Vector3::UP * up - viewForward * back;
+        // A small fixed lead keeps the car just below screen centre in every
+        // camera preset. The old world-space 10/s look smoothing effectively
+        // cancelled its speed-dependent look ahead at speed (and made aim pump
+        // on acceleration), so speed feel now comes from FOV alone.
+        const Vector3 targetLook = viewBase + viewForward * 0.5f;
+        cameraNode_->SetPosition(desiredPosition);
+        cameraNode_->LookAt(targetLook);
         camera_->SetFov(cameraFovBase_ + 5.729578f * speedNorm);
+        cameraInitialized_ = true;
     }
 
     bool ValidateAssetPair(const std::filesystem::path& simulationRoot,
@@ -1574,7 +1604,7 @@ private:
     Text* carSelectLabel_{};
     CameraMode cameraMode_{CameraMode::Chase};
     bool cameraInitialized_{};
-    Vector3 smoothedLook_{Vector3::ZERO};
+    Vector3 cameraAnchor_{Vector3::ZERO};
     float cameraAzimuth_{};
     float smoothedCameraSpeed_{};
     float lookBackAngle_{};

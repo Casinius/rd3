@@ -3,27 +3,24 @@
 //! # 契约（改动公开签名前先问决策者）
 //!
 //! * `Vehicle::new(&CarData)`：从资产数据推导参数，缺的用显式默认值。
-//! * `Vehicle::step(&dyn SurfaceProbe, &VehicleInput, dt)`：`dt` 恒为 `1.0 / SUBSTEP_HZ`，
-//!   由外部累加器按固定步长调用；内部**不得**读取墙钟时间，否则回放不可复现。
+//! * `Vehicle::step(&dyn SurfaceProbe, &VehicleInput, dt)`：默认 `dt = 1.0 / SUBSTEP_HZ`
+//!   （1000 Hz），也支持 600–1000 Hz 定步长；由外部累加器按固定步长调用；
+//!   内部**不得**读取墙钟时间，否则回放不可复现。
 //! * `Vehicle::state()`：渲染侧唯一读取入口，含 4 个车轮的接触/滑移/载荷，供 HUD 与遥测使用。
 //! * 车轮顺序恒为 `[FL, FR, RL, RR]`。
 //!
 //! 6DOF rigid body, multi-disc tire contact, brush tires and drivetrain are integrated
 //! here. Parry supplies chassis contact geometry; this core solves its own impulses.
 
-mod brush;
 mod chassis;
 pub mod clutch;
-mod disc;
-pub use disc::{DiscHit, DiscPatch};
 mod differential;
 pub mod drivetrain;
 pub mod suspension;
-mod tire;
+pub mod tire;
 pub mod thermal;
 mod vehicle;
 
-pub use brush::{BrushTire, TireForce, TireInput, TirePatchState, TireResponse};
 pub use chassis::{ChassisBox, ChassisContact, reduce_chassis_contacts};
 pub use clutch::{
     Clutch, ClutchInput, ClutchOutput, ClutchSpec, ClutchState, engagement_command,
@@ -33,7 +30,10 @@ pub use clutch::{
 pub use differential::{DiffOutput, Differential, DifferentialState};
 pub use drivetrain::{Drivetrain, DrivetrainDiagnostics};
 pub use thermal::ThermalState;
-pub use tire::nominal_load_n;
+pub use tire::{
+    BrushTire, ContactFeature, DiscHit, DiscPatch, FOOTPRINT_NX, FootprintInput, FootprintSliceState,
+    TireEnvelopeProfile, TireForce, TireInput, TirePatchState, TireResponse, nominal_load_n,
+};
 pub use vehicle::{
     CarParams, DriveLayout, SUBSTEP_HZ, SliceContact, Vehicle, VehicleInput, VehicleState,
     WheelState,

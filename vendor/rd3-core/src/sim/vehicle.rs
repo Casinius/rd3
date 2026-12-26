@@ -8,10 +8,11 @@
 //!
 //! # 数值方案
 //!
-//! 半隐式欧拉：先算力/力矩，更新速度，再用新速度积分位置。悬挂用临界阻尼比例，
-//! 轮胎力用每个车轮两个状态的接触印迹切向变形；纵向/侧向松弛长度分别取
-//! 轮胎档案的 `relaxation_length_long_m` / `relaxation_length_lat_m`，
-//! 不再用固定 10 ms 的力滞后。
+//! 半隐式欧拉：先算力/力矩，更新速度，再用新速度积分位置。悬挂用临界阻尼比例。
+//! 轮胎总力/力矩由每个车轮 5 个 DiscPatch 横向截面的分布式 2D 接触印迹
+//! （每截面 `FOOTPRINT_NX` 个纵向刷毛站）求和驱动；另有每轮一个集总
+//! 胎体/带束层松弛状态（`TirePatchState`，用轮胎档案的 `relaxation_length_*`），
+//! 在高速印迹驻留不足 ~4 子步时平滑切到解析稳态回退（4→8 步 crossfade）。
 //! 惯量张量在体坐标里按长方体近似，忽略陀螺项 `ω × Iω`（对角惯量下量级很小）。
 //!
 //! # 显式假设（资产里没有真值，标定时优先动这些）
@@ -24,15 +25,48 @@
 
 use glam::{Quat, Vec3};
 
-use super::DiscPatch;
-use super::brush::{TireInput, TirePatchState};
 use super::drivetrain::Drivetrain;
 use super::suspension::Axle;
+use super::tire::{
+    BrushTire, CarcassVertical, ContactFeature, DiscPatch, FootprintInput, FootprintSliceState,
+    TireEnvelopeProfile, TireInput, TirePatchState, resolve_normal_contact,
+};
 use super::{SurfaceProbe, SurfaceProps};
 use crate::assets::CarData;
 
 /// 物理子步频率。外部按 `1/1000` 秒调用 `step`。
+/// 模型在 600–1000 Hz 均稳定；默认保持 1000 Hz。
 pub const SUBSTEP_HZ: f32 = 1000.0;
+
+/// 分布式印迹的半拉格朗日网格工作量很小（5 slice × 10 站，固定数组），
+/// 因此在高速时才需要回退到解析稳态。
+/// 印迹驻留步数 `(2a / v_roll) / dt` 低于 `MIN` 用解析稳态 + 胎体松弛，
+/// 高于 `FULL` 完全用分布式印迹，中间平滑 crossfade。
+/// 阈值按 `SUBSTEP_HZ`（1 kHz）的等效驻留步数固定，保证同一车速在
+/// 600/1000 Hz 下切到同一分支（不再随调用 dt 改变物理切换点）。
+const FOOTPRINT_FALLBACK_STEPS: f32 = 4.0;
+const FOOTPRINT_DISTRIBUTED_STEPS: f32 = 8.0;
+
+#[inline]
+fn footprint_blend_weight(a_m: f32, v_roll: f32, dt: f32) -> f32 {
+    if !a_m.is_finite() || !v_roll.is_finite() || !dt.is_finite() || dt <= 0.0 {
+        return 1.0;
+    }
+    if v_roll <= 1e-4 {
+        return 1.0;
+    }
+    // 物理驻留时间 (2a/v_roll) 换算到 1 kHz 等效步数，与调用子步长无关。
+    let residence_steps = (2.0 * a_m / v_roll) * SUBSTEP_HZ;
+    if !residence_steps.is_finite() || residence_steps >= FOOTPRINT_DISTRIBUTED_STEPS {
+        1.0
+    } else if residence_steps <= FOOTPRINT_FALLBACK_STEPS {
+        0.0
+    } else {
+        let t = (residence_steps - FOOTPRINT_FALLBACK_STEPS)
+            / (FOOTPRINT_DISTRIBUTED_STEPS - FOOTPRINT_FALLBACK_STEPS);
+        t * t * (3.0 - 2.0 * t)
+    }
+}
 
 /// 牵引力控制前馈限扭取峰值附着的比例（略低于 1，保证工作点在稳定上升段）。
 const TRACTION_CAP_FRACTION: f32 = 0.96;
@@ -158,6 +192,10 @@ pub struct CarParams {
     pub bump_steer_per_m: f32,
     pub wheel_width_front_m: f32,
     pub wheel_width_rear_m: f32,
+    /// 前后轮胎包络的胎肩圆角半径（m）。默认 0 = 旧薄圆盘平直胎面，
+    /// 设为非零值（不超过半胎宽）启用圆角胎肩回转面。
+    pub tire_shoulder_radius_front_m: f32,
+    pub tire_shoulder_radius_rear_m: f32,
 }
 
 impl CarParams {
@@ -177,6 +215,16 @@ impl CarParams {
         } else {
             self.wheel_width_rear_m
         }
+    }
+
+    /// 该轮的胎肩圆角半径（按轴）。默认 0（平直圆盘）。
+    pub fn wheel_shoulder_radius(&self, wheel: usize) -> f32 {
+        let r = if wheel < 2 {
+            self.tire_shoulder_radius_front_m
+        } else {
+            self.tire_shoulder_radius_rear_m
+        };
+        if r.is_finite() { r.max(0.0) } else { 0.0 }
     }
 
     /// 整车平均轮半径（用于气动/传动等不区分轴的量）。
@@ -472,6 +520,8 @@ impl CarParams {
             bump_steer_per_m: t.front.bump_steer_per_m,
             wheel_width_front_m: t.wheel_width_front_m,
             wheel_width_rear_m: t.wheel_width_rear_m,
+            tire_shoulder_radius_front_m: 0.0,
+            tire_shoulder_radius_rear_m: 0.0,
         }
     }
 
@@ -623,6 +673,8 @@ pub struct SliceContact {
     pub surface_scale: f32,
     /// 截面沿轮轴的偏移（m）。
     pub offset_m: f32,
+    /// 接触特征（Tread / Shoulder / 未来 EndCap）。
+    pub feature: ContactFeature,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -727,11 +779,13 @@ pub struct Vehicle {
     state: VehicleState,
     drivetrain: Drivetrain,
     /// 刷子轮胎模型（每台车按自己的轮胎档案构造）
-    brush: crate::sim::brush::BrushTire,
-    /// 单点胎面切向挠度状态（统一低速 `step_patch` 状态）。
-    tire_patch_state: [TirePatchState; 4],
-    /// 逐截面胎面切向挠度状态，`[每轮][截面]`。
-    tire_slice_state: [[TirePatchState; 5]; 4],
+    brush: BrushTire,
+    /// 单点/胎体集总切向挠度状态：高速解析回退分支的小胎体/带束层松弛层，
+    /// 也保留给数值兜底（与旧单点 oracle 兼容）。
+    tire_carcass_state: [TirePatchState; 4],
+    /// 逐截面分布式印迹状态 `[每轮][DiscPatch 5 截面]`；每个截面沿滚动方向
+    /// 固定 `FOOTPRINT_NX` 个刷毛单元（总力/力矩的主要驱动）。
+    tire_slice_state: [[FootprintSliceState; 5]; 4],
     wheel_candidates: Vec<u32>,
     pub(super) chassis_contacts: Vec<super::ChassisContact>,
     /// 每轮热状态（胎温/胎压、刹车盘温）。
@@ -774,7 +828,7 @@ impl Vehicle {
         // 名义单轮载荷基准必须贯穿 BrushTire 构造（刷毛刚度反解）与运行时
         // 调用（μ 载荷敏感、印迹半长、峰值滑移）：两者取同一个 mass·g/4。
         let nominal_fz = (params.mass_kg * GRAVITY / 4.0).max(1.0);
-        let brush = crate::sim::brush::BrushTire::new(profile, nominal_fz);
+        let brush = BrushTire::new(profile, nominal_fz);
         // 射线从支点向下打，长度必须覆盖"最长的悬挂 + 下落余量"。
         // 用四轮里最大的 rest_len，加 0.6 m 余量（车轮离地/车体抬高时也能摸到地面）。
         // 太短会让车轮"看不见地面"→ 载荷归零 → 车穿过地面。
@@ -787,8 +841,8 @@ impl Vehicle {
             chassis_contacts: Vec::with_capacity(super::chassis::MAX_CHASSIS_CONTACTS),
             drivetrain,
             brush,
-            tire_patch_state: [TirePatchState::default(); 4],
-            tire_slice_state: [[TirePatchState::default(); 5]; 4],
+            tire_carcass_state: [TirePatchState::default(); 4],
+            tire_slice_state: [[FootprintSliceState::default(); 5]; 4],
             wheel_candidates: Vec::with_capacity(64),
             thermal: [super::thermal::ThermalState::cold(); 4],
         }
@@ -813,8 +867,23 @@ impl Vehicle {
         (self.params.mass_kg * GRAVITY / 4.0).max(1.0)
     }
 
+    /// 设置前后轴的轮胎胎肩圆角半径（m）。非有限/负值按 0 处理；
+    /// 0 保持旧平直圆盘行为，非零启用回转面包络。
+    pub fn set_tire_shoulder_radius(&mut self, front_m: f32, rear_m: f32) {
+        self.params.tire_shoulder_radius_front_m = if front_m.is_finite() {
+            front_m.max(0.0)
+        } else {
+            0.0
+        };
+        self.params.tire_shoulder_radius_rear_m = if rear_m.is_finite() {
+            rear_m.max(0.0)
+        } else {
+            0.0
+        };
+    }
+
     /// 这台车的刷子轮胎模型（含型号对应的真实规格与 μ）。
-    pub fn brush(&self) -> &crate::sim::brush::BrushTire {
+    pub fn brush(&self) -> &BrushTire {
         &self.brush
     }
 
@@ -824,13 +893,31 @@ impl Vehicle {
     }
 
     /// 当前接触印迹切向变形（m），只读诊断/测试用。
+    ///
+    /// 返回各 active 横向截面分布式印迹平均挠度按截面载荷加权的均值，
+    /// 兼容旧的整车/夹具诊断接口。
     pub fn tire_patch_deflection(&self, wheel: usize) -> [f32; 2] {
-        self.tire_patch_state[wheel].u
+        let slices = &self.state.wheels[wheel].slices;
+        let mut num = [0.0f32; 2];
+        let mut den = 0.0f32;
+        for (k, s) in slices.iter().enumerate() {
+            if s.load_n > 1.0 {
+                let u = self.tire_slice_state[wheel][k].mean_deflection();
+                num[0] += u[0] * s.load_n;
+                num[1] += u[1] * s.load_n;
+                den += s.load_n;
+            }
+        }
+        if den > 0.0 {
+            [num[0] / den, num[1] / den]
+        } else {
+            [0.0, 0.0]
+        }
     }
 
-    /// 当前逐截面切向变形（m），只读诊断/测试用。
+    /// 当前逐截面分布式印迹平均切向变形（m），只读诊断/测试用。
     pub fn tire_slice_deflection(&self, wheel: usize, slice: usize) -> [f32; 2] {
-        self.tire_slice_state[wheel][slice].u
+        self.tire_slice_state[wheel][slice.min(4)].mean_deflection()
     }
 
     /// 可变访问：仅用于数值兜底（把 NaN 状态复位），不要用它做常规物理修改。
@@ -876,15 +963,18 @@ impl Vehicle {
             ..Default::default()
         });
         self.update_hubs(0.0, 0.0);
-        self.tire_patch_state = [TirePatchState::default(); 4];
-        self.tire_slice_state = [[TirePatchState::default(); 5]; 4];
+        self.tire_carcass_state = [TirePatchState::default(); 4];
+        self.tire_slice_state = [[FootprintSliceState::default(); 5]; 4];
     }
 
-    /// 固定步长推进。`dt` 必须等于 `1.0 / SUBSTEP_HZ`。
+    /// 固定步长推进。默认 `dt = 1.0 / SUBSTEP_HZ`（1000 Hz）；模型在
+    /// 600–1000 Hz 定步长下稳定（dt ∈ [0.001, 1/600]）。
     pub fn step(&mut self, world: &dyn SurfaceProbe, input: &VehicleInput, dt: f32) {
         debug_assert!(
-            (dt - 1.0 / SUBSTEP_HZ).abs() < 1e-6,
-            "step() 必须由外部按 1/{SUBSTEP_HZ} 秒驱动，收到 dt={dt}"
+            dt.is_finite()
+                && dt >= 1.0 / SUBSTEP_HZ - 1e-6
+                && dt <= 1.0 / 600.0 + 1e-6,
+            "step() 支持 600–1000 Hz 定步长（默认 1/{SUBSTEP_HZ} 秒），收到 dt={dt}"
         );
         let input = input.clamped();
         self.state.throttle = input.throttle;
@@ -982,7 +1072,12 @@ impl Vehicle {
                 + w.hub_offset_m;
             arms[i] = arm;
             let center = self.state.position + rot * arm;
-            let mut patch = DiscPatch::new(center, axis, r, self.params.wheel_width(i));
+            let profile = TireEnvelopeProfile::new(
+                r,
+                self.params.wheel_width(i),
+                self.params.wheel_shoulder_radius(i),
+            );
+            let mut patch = DiscPatch::with_profile(center, axis, profile);
             world.wheel_contact(&mut patch, &mut self.wheel_candidates);
             let relative_velocity = up * w.travel_vel_mps;
             let velocity = self.point_velocity(center) + relative_velocity;
@@ -993,10 +1088,9 @@ impl Vehicle {
             let fz = w.load_n;
             let mut ground = Vec3::ZERO;
             let mut tire_moment = Vec3::ZERO;
-            let mut align_moment = Vec3::ZERO;
             let mut turn_mz = 0.0;
-            let mut tangent_moment = Vec3::ZERO;
             let mut applied_sum = Vec3::ZERO;
+            let mut applied_sum_unprojected = Vec3::ZERO;
             // 本子步胎面滑移耗散功率（W）。接触分支里算，离地时为 0。
             let mut tire_slip_power_w = 0.0f32;
             // 制动/手刹的扭矩上限与轮胎力用同一个载荷敏感 μ，
@@ -1004,7 +1098,6 @@ impl Vehicle {
             // 胎温/胎压乘子也并入这里，与轮胎力保持同一基准。
             let tire_mu_mult = self.thermal[i].tire_mu_multiplier();
             let brake_mu = self.brush.mu_for_load(fz) * surface_scale * tire_mu_mult;
-            let mut tire_fx = 0.0;
             // 驱动/制动/手刹扭矩先算出来：轮速隐式更新会用到。
             let mut brake_power_w = 0.0f32;
             // 驱动 / 制动扭矩
@@ -1056,7 +1149,6 @@ impl Vehicle {
                 w.slip_angle = v_lat.atan2(v_long.abs());
                 w.slip_ratio = (v_sx / v_long.abs().max(2.0)).clamp(-1.5, 1.5);
                 w.slide_speed = v_sx.hypot(v_lat);
-                // 统一低速 step_patch：一阶松弛更新胎面挠度并返回力与 dFx/dsx（已裁剪，含 camber thrust）。
                 let surface_mu = surface_scale * tire_mu_mult;
                 // 负 camber = 轮胎顶部朝车内侧。轮轴右侧抬起（tilt>0）时
                 // 右轮顶部朝左 = 内侧（负 camber），左轮则是正 camber。
@@ -1069,40 +1161,162 @@ impl Vehicle {
                     surface_mu_scale: surface_mu,
                     camber_rad,
                 };
-                // 轮速/胎面挠度耦合用线性化后向 Euler：先取旧胎面状态的
-                // 力与 dFx/du，再解出新的轮速，最后用新轮速推进胎面状态。
+                // 轮速耦合：线性化后向 Euler，切线/当前一步力来自**实际**驱动
+                // 分支（分布式印迹 + 高速回退的混合），用 ±eps 的局部有限差分
+                // 求 dFx/d(ωR)。这样残余胎面力会被轮速自由度正确吸收，不会
+                // 出现旧单点/分布式力不一致导致的低速“幽灵驱动力”。
                 let omega_old = w.spin_vel;
-                let state_old = self.tire_patch_state[i];
-                let old_resp = self.brush.state_response(&state_old, patch_input);
                 let l_long = self.brush.relax_length_long();
-                let k_long = v_long.abs() / l_long;
-                let d = 1.0 + dt * k_long;
-                let k_u = (old_resp.dfx_ds / l_long).max(0.0);
-                let extra = r * r * dt * dt * k_u / d;
-                let omega = (inertia_w * omega_old
-                    + dt * (wheel_torque - old_resp.force.fx * r)
-                    + r * k_u * dt * dt * (v_long + k_long * state_old.u[0]) / d)
-                    / (inertia_w + extra).max(1e-6);
-                w.spin_vel = if omega.is_finite() { omega } else { omega_old };
-                patch_input.wheel_surface_speed = w.spin_vel * r;
-                let patch_resp = self
-                    .brush
-                    .step_patch(&mut self.tire_patch_state[i], patch_input, dt);
-                let brush = patch_resp.force;
-                w.phi = brush.phi;
-                // 单点瞬态 brush 给出总力；逐截面力只负责分布和力矩。
-                let f_total = fwd * brush.fx + right * brush.fy;
-                tire_fx = brush.fx;
+                let l_lat = self.brush.relax_length_lat();
+                let ws_old = omega_old * r;
+                let a_wheel = self.brush.contact_half_length_at(fz);
+                let v_roll_old = v_long.abs();
+                let dist_weight_old = footprint_blend_weight(a_wheel, v_roll_old, dt);
+
                 let slices = w.slices;
                 let active_load: f32 = slices
                     .iter()
                     .map(|s| if s.load_n > 1.0 { s.load_n } else { 0.0 })
                     .sum();
-                let mut raw = [(Vec3::ZERO, Vec3::ZERO); 5];
-                let mut sum_raw = Vec3::ZERO;
+                let v_ref_inst = v_long.abs();
+
+                let eps_ws = (ws_old.abs() * 1e-3).max(2e-3);
+                let ws_trials = [ws_old, ws_old + eps_ws, ws_old - eps_ws];
+                let mut carcass_trials = [self.tire_carcass_state[i]; 3];
+                let mut carcass_fx = [0.0f32; 3];
+                let mut sx_c_trials = [0.0f32; 3];
+                let mut sy_c_trials = [0.0f32; 3];
+                for t in 0..3 {
+                    let ti = TireInput {
+                        wheel_surface_speed: ws_trials[t],
+                        ..patch_input
+                    };
+                    let resp = self.brush.step_patch(&mut carcass_trials[t], ti, dt);
+                    carcass_fx[t] = resp.force.fx;
+                    sx_c_trials[t] = carcass_trials[t].u[0] / l_long;
+                    sy_c_trials[t] = carcass_trials[t].u[1] / l_lat;
+                }
+                let mut fx_trials = [0.0f32; 3];
+                if active_load <= 1.0 {
+                    fx_trials = carcass_fx;
+                } else {
+                    for (k, s) in slices.iter().enumerate() {
+                        if s.load_n <= 1.0 || s.feature == ContactFeature::EndCap {
+                            continue;
+                        }
+                        let n = s.normal;
+                        let fwd_i = (wheel_dir - n * wheel_dir.dot(n)).normalize_or(body_fwd);
+                        let right_i = n.cross(fwd_i).normalize_or(Vec3::X);
+                        let v_point_i = self.state.velocity
+                            + self
+                                .state
+                                .angular_velocity
+                                .cross(s.point - self.state.position)
+                            + relative_velocity;
+                        let v_long_i = v_point_i.dot(fwd_i);
+                        let v_lat_i = v_point_i.dot(right_i);
+                        let slice_mu = s.surface_scale * tire_mu_mult;
+                        let v_lat_grad = self.state.angular_velocity.dot(n);
+                        let load_frac = (s.load_n / fz.max(1.0)).clamp(0.0, 1.0);
+                        let (delta_sx, delta_sy) = if v_ref_inst > 1e-6 {
+                            (
+                                -(v_long_i - v_long) / v_ref_inst,
+                                -(v_lat_i - v_lat) / v_ref_inst,
+                            )
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        for t in 0..3 {
+                            let mut st_copy = self.tire_slice_state[i][k];
+                            let fp_input = FootprintInput {
+                                v_long: v_long_i,
+                                v_lat: v_lat_i,
+                                v_lat_grad,
+                                wheel_surface_speed: ws_trials[t],
+                                fz_total: fz,
+                                fz_slice: s.load_n,
+                                surface_mu_scale: slice_mu,
+                                camber_rad,
+                            };
+                            let dist = self.brush.step_footprint_slice(
+                                &mut st_copy,
+                                fp_input,
+                                dt,
+                            );
+                            let fb = self.brush.force_from_normalized_slip(
+                                sx_c_trials[t] + delta_sx,
+                                sy_c_trials[t] + delta_sy,
+                                fz,
+                                slice_mu,
+                                camber_rad,
+                            );
+                            let f_vec = (fwd_i * fb.fx + right_i * fb.fy)
+                                * (load_frac * (1.0 - dist_weight_old))
+                                + (fwd_i * dist.fx + right_i * dist.fy) * dist_weight_old;
+                            fx_trials[t] += f_vec.dot(fwd);
+                        }
+                    }
+                }
+                let fx_step_old = fx_trials[0];
+                let mut tangent = (fx_trials[1] - fx_trials[2]) / (2.0 * eps_ws);
+                if !tangent.is_finite() || tangent < 0.0 {
+                    // 数值退化时退回解析/胎体刚度量级（保守正阻尼）。
+                    let state_old = self.tire_carcass_state[i];
+                    let old_resp = self.brush.state_response(&state_old, patch_input);
+                    let k_long = v_long.abs() / l_long;
+                    let d = 1.0 + dt * k_long;
+                    tangent = (old_resp.dfx_ds / l_long).max(0.0) * dt / d;
+                }
+                let denom = inertia_w + dt * r * r * tangent;
+                // 轮速隐式更新保留旧 `fx * r` 标称半径力臂：推广为接触点叉乘
+                // 力矩会引入胎体下沉深度（h = r - depth）与圆角胎肩径向差异，
+                // 使平坦路面结果改变，故先保持现有标定；待后续再几何化。
+                let omega = omega_old + dt * (wheel_torque - fx_step_old * r) / denom.max(1e-6);
+                w.spin_vel = if omega.is_finite() { omega } else { omega_old };
+                let wheel_surface_speed = w.spin_vel * r;
+                patch_input.wheel_surface_speed = wheel_surface_speed;
+                // 1–2 个集总胎体/带束层松弛层（每轮一个 TirePatchState），
+                // 同时作为高速解析回退分支的低通滑移状态。
+                let carcass_resp = self
+                    .brush
+                    .step_patch(&mut self.tire_carcass_state[i], patch_input, dt);
+                let brush = carcass_resp.force;
+                let sx_c = self.tire_carcass_state[i].u[0] / l_long;
+                let sy_c = self.tire_carcass_state[i].u[1] / l_lat;
+
+                // 速度自适应：印迹在 1 kHz 下的等效驻留步数 (2a/|v_long|)·SUBSTEP_HZ。
+                // 高速时印迹一个子步就扫完，用解析稳态 + 胎体松弛回退；
+                // 低/中速完全用分布式印迹，中间平滑 crossfade。
+                let v_roll = v_long.abs();
+                let dist_weight = footprint_blend_weight(a_wheel, v_roll, dt);
+                let (sx_center_inst, sy_center_inst) = if v_ref_inst > 1e-6 {
+                    (
+                        (wheel_surface_speed - v_long) / v_ref_inst,
+                        -v_lat / v_ref_inst,
+                    )
+                } else {
+                    (0.0, 0.0)
+                };
+
+                let mut phi_num = 0.0f32;
                 for (k, s) in slices.iter().enumerate() {
                     if s.load_n <= 1.0 {
-                        self.tire_slice_state[i][k] = TirePatchState::default();
+                        self.tire_slice_state[i][k].clear();
+                        if s.load_n > 0.0 {
+                            // 微载荷：只承担法向，不拿切向力，也不留切向状态。
+                            let ground_i = s.normal * s.load_n;
+                            let arm = s.point - center;
+                            ground += ground_i;
+                            tire_moment += arm.cross(ground_i);
+                        }
+                        continue;
+                    }
+                    if s.feature == ContactFeature::EndCap {
+                        // 端面/胎侧只承担法向，不施加胎面刷子切向力。
+                        let ground_i = s.normal * s.load_n;
+                        let arm = s.point - center;
+                        ground += ground_i;
+                        tire_moment += arm.cross(ground_i);
                         continue;
                     }
                     let n = s.normal;
@@ -1116,68 +1330,131 @@ impl Vehicle {
                         + relative_velocity;
                     let v_long_i = v_point_i.dot(fwd_i);
                     let v_lat_i = v_point_i.dot(right_i);
-                    let slice_input = TireInput {
+                    let slice_mu = s.surface_scale * tire_mu_mult;
+                    let v_lat_grad = self.state.angular_velocity.dot(n);
+
+                    // 分布式 2D 接触印迹瞬态（主分支）。
+                    let fp_input = FootprintInput {
                         v_long: v_long_i,
                         v_lat: v_lat_i,
-                        wheel_surface_speed: w.spin_vel * r,
-                        fz: s.load_n,
-                        surface_mu_scale: s.surface_scale * tire_mu_mult,
+                        v_lat_grad,
+                        wheel_surface_speed,
+                        fz_total: fz,
+                        fz_slice: s.load_n,
+                        surface_mu_scale: slice_mu,
                         camber_rad,
                     };
-                    let slice_resp = self.brush.step_patch(
+                    let dist = self.brush.step_footprint_slice(
                         &mut self.tire_slice_state[i][k],
-                        slice_input,
+                        fp_input,
                         dt,
                     );
-                    let f = slice_resp.force;
-                    let fw = fwd_i * f.fx + right_i * f.fy;
-                    raw[k] = (fw, right_i);
-                    sum_raw += fw;
-                }
-                // 气动拖距用轮胎侧偏角 α 决定的 trail(α)（已在
-                // BrushTire::force 内按 α 衰减，见 brush.trail_m），
-                // 不再用合成 φ——纵向滑移不再错误压掉回正力矩。
-                let trail = brush.trail_m;
-                for (k, s) in slices.iter().enumerate() {
-                    if s.load_n <= 0.0 {
-                        continue;
-                    }
-                    let n_i = s.normal;
-                    if s.load_n > 1.0 {
-                        let wgt = s.load_n / active_load;
-                        let (fw, right_i) = raw[k];
-                        let fw = fw - sum_raw * wgt + f_total * wgt;
-                        // 投影回该截面切平面，法向支撑严格由 load_n 决定。
-                        let fw = fw - n_i * fw.dot(n_i);
-                        applied_sum += fw;
-                        tangent_moment += (s.point - center).cross(fw);
-                        turn_mz += (s.point - center).cross(fw).dot(n_i);
-                        let fy_i = fw.dot(right_i);
-                        align_moment += n_i * (-fy_i * trail);
-                        let ground_i = n_i * s.load_n + fw;
-                        ground += ground_i;
-                        tire_moment += (s.point - center).cross(ground_i);
+
+                    // 高速解析稳态回退分支：以胎体松弛滑移为基准，加上该切片
+                    // 局部速度相对轮心的一阶差（保留 yaw/turn-slip 分布）。
+                    let load_frac = (s.load_n / fz.max(1.0)).clamp(0.0, 1.0);
+                    let (delta_sx, delta_sy) = if v_ref_inst > 1e-6 {
+                        let sx_i = (wheel_surface_speed - v_long_i) / v_ref_inst;
+                        let sy_i = -v_lat_i / v_ref_inst;
+                        (sx_i - sx_center_inst, sy_i - sy_center_inst)
                     } else {
-                        // 微载荷：只承担法向，不拿切向力，也不留状态。
-                        let ground_i = n_i * s.load_n;
-                        ground += ground_i;
-                        tire_moment += (s.point - center).cross(ground_i);
+                        (0.0, 0.0)
+                    };
+                    let fb = self.brush.force_from_normalized_slip(
+                        sx_c + delta_sx,
+                        sy_c + delta_sy,
+                        fz,
+                        slice_mu,
+                        camber_rad,
+                    );
+                    // 解析 oracle 按正向滚动定义，倒车时回正力矩相对车体坐标反号。
+                    let mut fb_mz = if v_long_i < 0.0 { -fb.mz } else { fb.mz };
+                    // 高速回退分支补回 turn-slip 的一阶解析力矩：
+                    // sy(x)=sy0 - v_lat_grad·x/|v_long| 在小/中滑移下产生
+                    // Mz = -(a²/3)·(dFy/dsy)·v_lat_grad/|v_long|（分布刚度
+                    // 均匀时 x² 加权均值为 a²/3）。
+                    if v_ref_inst > 1e-6
+                        && v_lat_grad.abs() > 1e-9
+                        && dist_weight < 1.0
+                    {
+                        let sy_fb = sy_c + delta_sy;
+                        let h = 1e-3f32;
+                        let fyp = self
+                            .brush
+                            .force_from_normalized_slip(
+                                sx_c + delta_sx,
+                                sy_fb + h,
+                                fz,
+                                slice_mu,
+                                camber_rad,
+                            )
+                            .fy;
+                        let fym = self
+                            .brush
+                            .force_from_normalized_slip(
+                                sx_c + delta_sx,
+                                sy_fb - h,
+                                fz,
+                                slice_mu,
+                                camber_rad,
+                            )
+                            .fy;
+                        let dfy_dsy = (fyp - fym) / (2.0 * h);
+                        let a_contact = self.brush.contact_half_length_at(fz);
+                        let mz_turn =
+                            -(a_contact * a_contact / 3.0) * dfy_dsy * v_lat_grad / v_ref_inst;
+                        if mz_turn.is_finite() {
+                            fb_mz += mz_turn;
+                        }
                     }
+
+                    let fw_unprojected = (fwd_i * fb.fx + right_i * fb.fy)
+                        * (load_frac * (1.0 - dist_weight))
+                        + (fwd_i * dist.fx + right_i * dist.fy) * dist_weight;
+                    // 投影回截面切平面；法向支撑严格由 load_n 决定。
+                    let fw = fw_unprojected - n * fw_unprojected.dot(n);
+                    let mz_k = fb_mz * load_frac * (1.0 - dist_weight)
+                        + dist.mz * dist_weight;
+                    applied_sum += fw;
+                    applied_sum_unprojected += fw_unprojected;
+                    let arm = s.point - center;
+                    let ground_i = n * s.load_n + fw;
+                    ground += ground_i;
+                    // 接触力作用点矩 + 切片内部沿滚动方向的分布力矩（气动拖距）。
+                    tire_moment += arm.cross(ground_i) + n * mz_k;
+                    // 诊断 turn-slip 分量：跨宽度分布 + 分布式纵向分布力矩
+                    // （回退分支的解析 trail 只进总 Mz，不混入 turn_mz 诊断）。
+                    turn_mz += arm.cross(fw).dot(n) + dist.mz * dist_weight;
+                    phi_num += (fb.phi * (1.0 - dist_weight) + dist.phi * dist_weight)
+                        * load_frac;
+                }
+                if active_load > 1.0 {
+                    w.phi = if phi_num.is_finite() {
+                        phi_num.clamp(0.0, 16.0)
+                    } else {
+                        0.0
+                    };
                 }
                 if active_load <= 1.0 {
-                    // 没有 active 截面：总切向力施加在加权点，法向仍按截面求和。
-                    // 这是既有 P2 fallback：微载荷截面在上面的分支已清零切向状态，
-                    // 切向力只由单点总力承担；低速 stick 只在 active 截面上生效。
-                    let ground_f = f_total;
+                    // 没有 active 截面：总切向力施加在加权接触点，法向仍按截面求和。
+                    let ground_f =
+                        fwd * brush.fx + right * brush.fy;
+                    let arm = point - center;
                     ground += ground_f;
-                    let m = (point - center).cross(ground_f);
-                    tire_moment += m;
-                    tangent_moment = m;
-                    applied_sum += f_total;
-                    align_moment = normal * (-brush.fy * trail);
+                    tire_moment += arm.cross(ground_f) + normal * brush.mz;
+                    applied_sum += ground_f;
+                    applied_sum_unprojected += ground_f;
+                    turn_mz += arm.cross(ground_f).dot(normal);
+                    w.phi = if brush.phi.is_finite() {
+                        brush.phi.clamp(0.0, 16.0)
+                    } else {
+                        0.0
+                    };
                 }
-                let mz_total = (tire_moment + align_moment).dot(normal);
-                let slice_force_error = applied_sum - f_total;
+                let mz_total = tire_moment.dot(normal);
+                // 真实的切向投影残差（投影前逐截面力和 - 投影后总和），
+                // 而不是 applied_sum 与自身的恒零比较。
+                let slice_force_error = applied_sum - applied_sum_unprojected;
                 let applied_normal_n = ground.dot(normal);
                 let roll = -ROLLING_RESISTANCE
                     * (1.0 + rolling * 6.0)
@@ -1186,8 +1463,8 @@ impl Vehicle {
                 let roll_f = fwd * roll;
                 ground += roll_f;
                 tire_moment += (point - center).cross(roll_f);
-                w.force_long_n = tire_fx + roll;
-                w.force_lat_n = brush.fy;
+                w.force_long_n = applied_sum.dot(fwd) + roll;
+                w.force_lat_n = applied_sum.dot(right);
                 w.tire_mz_nm = mz_total;
                 w.turn_mz_nm = turn_mz;
                 w.slice_force_error_n = slice_force_error;
@@ -1196,8 +1473,8 @@ impl Vehicle {
                 let horizontal = ground - normal * ground.dot(normal);
                 tire_slip_power_w = (horizontal.length() * w.slide_speed).max(0.0);
             } else {
-                self.tire_patch_state[i] = TirePatchState::default();
-                self.tire_slice_state[i] = [TirePatchState::default(); 5];
+                self.tire_carcass_state[i] = TirePatchState::default();
+                self.tire_slice_state[i] = [FootprintSliceState::default(); 5];
                 w.force_long_n = 0.0;
                 w.force_lat_n = 0.0;
                 w.slip_ratio = 0.0;
@@ -1213,7 +1490,7 @@ impl Vehicle {
             // contact moment about the hub pass through the suspension links.
             hub_force[i] = ground.dot(up) - w.suspension_force_n;
             ground_force[i] = ground;
-            contact_moment[i] = tire_moment + align_moment;
+            contact_moment[i] = tire_moment;
             // 离地时轮速只受驱动/制动扭矩作用；接地轮速已在上面与胎面挠度
             // 耦合做了线性化后向 Euler 隐式更新。
             if !w.contact {
@@ -1524,55 +1801,46 @@ impl WheelState {
         axle: &Axle,
         velocity: Vec3,
     ) -> (f32, f32) {
-        self.normal = Vec3::ZERO;
-        self.point = Vec3::ZERO;
-        self.load_n = 0.0;
-        self.contact_samples = 0;
-        self.tire_deflection_m = 0.0;
+        // 法向接触走 sim::tire::contact 接口：胎体垂向柔度 + DiscPatch 几何命中。
+        let carcass = CarcassVertical::from_axle(axle);
+        let contact = resolve_normal_contact(patch, &carcass, velocity);
+        self.contact = contact.contact;
+        self.point = contact.point;
+        self.normal = contact.normal;
+        self.load_n = contact.load_n;
+        self.contact_samples = contact.contact_samples as u8;
+        self.tire_deflection_m = contact.tire_deflection_m;
         self.surface = 0;
         self.slices = [SliceContact::default(); 5];
-        let mut peak = 0.0;
-        let mut scale = 0.0;
-        let mut rolling = 0.0;
-        for h in patch.hits() {
-            // Deep compression near the rim dissipates more energy than normal running.
-            let crush = (h.depth * axle.tire_rate / (axle.preload_n + axle.unsprung_kg * GRAVITY)
-                - 1.5)
-                .clamp(0.0, 4.0);
-            let load = (axle.tire_rate * h.depth
-                - axle.tire_damping * (1.0 + crush * crush) * velocity.dot(h.normal))
-            .max(0.0)
-                / patch.count as f32;
-            self.tire_deflection_m += h.depth / patch.count as f32;
-            if load <= 0.0 {
-                continue;
-            }
-            self.contact_samples += 1;
-            self.point += h.point * load;
-            self.normal += h.normal * load;
-            self.load_n += load;
-            let props = world.surface(h.surface);
-            let s = surface_scale(props);
-            self.slices[h.slice as usize] = SliceContact {
-                load_n: load,
-                point: h.point,
-                normal: h.normal,
-                surface_scale: s,
-                offset_m: h.offset_m,
-            };
-            scale += s * load;
-            rolling += props.roll_inducement * load;
-            if load > peak {
-                peak = load;
-                self.surface = h.surface;
-            }
-        }
-        self.contact = self.load_n > 0.0;
         if !self.contact {
             return (0.0, 0.0);
         }
-        self.point /= self.load_n;
-        self.normal = self.normal.normalize_or(Vec3::Y);
+
+        // 路面附着/滚动阻力属性属于车辆侧的环境查询；法向接口不查路面。
+        let mut peak = 0.0;
+        let mut scale = 0.0;
+        let mut rolling = 0.0;
+        for (index, slice) in contact.slices.iter().enumerate() {
+            if slice.load_n <= 0.0 {
+                continue;
+            }
+            let props = world.surface(slice.surface);
+            let s = surface_scale(props);
+            self.slices[index] = SliceContact {
+                load_n: slice.load_n,
+                point: slice.point,
+                normal: slice.normal,
+                surface_scale: s,
+                offset_m: slice.offset_m,
+                feature: slice.feature,
+            };
+            scale += s * slice.load_n;
+            rolling += props.roll_inducement * slice.load_n;
+            if slice.load_n > peak {
+                peak = slice.load_n;
+                self.surface = slice.surface;
+            }
+        }
         (scale / self.load_n, rolling / self.load_n)
     }
 }
@@ -1589,5 +1857,41 @@ impl std::fmt::Debug for Vehicle {
             .field("gear", &self.state.gear)
             .field("rpm", &self.state.rpm)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FOOTPRINT_DISTRIBUTED_STEPS, FOOTPRINT_FALLBACK_STEPS, footprint_blend_weight};
+
+    #[test]
+    fn footprint_blend_weight_continuous_with_steps_thresholds() {
+        let a = 0.12f32;
+        let dt = 0.001f32;
+        let speed_at = |steps: f32| 2.0 * a / (steps * dt);
+        assert_eq!(footprint_blend_weight(a, 1e9, dt), 0.0);
+        assert_eq!(footprint_blend_weight(a, speed_at(FOOTPRINT_DISTRIBUTED_STEPS + 1.0), dt), 1.0);
+        let mut prev = 0.0f32;
+        // 按驻留步数从低到高扫描（步数越高 → 越偏分布式）
+        for i in 0..=40 {
+            let steps = FOOTPRINT_FALLBACK_STEPS
+                + (FOOTPRINT_DISTRIBUTED_STEPS - FOOTPRINT_FALLBACK_STEPS) * i as f32 / 40.0;
+            let vx = 2.0 * a / (steps * dt);
+            let w = footprint_blend_weight(a, vx, dt);
+            assert!((0.0..=1.0).contains(&w));
+            assert!(w + 1e-6 >= prev, "blend 应随驻留步数单调增: {prev} -> {w}");
+            prev = w;
+        }
+        // 精确阈值处：<= fallback 步数走回退，>= distributed 步数走分布式。
+        assert_eq!(
+            footprint_blend_weight(a, speed_at(FOOTPRINT_FALLBACK_STEPS), dt),
+            0.0
+        );
+        assert_eq!(
+            footprint_blend_weight(a, speed_at(FOOTPRINT_DISTRIBUTED_STEPS), dt),
+            1.0
+        );
+        // 零/静止速度走分布式（不触发高速回退）
+        assert_eq!(footprint_blend_weight(a, 0.0, dt), 1.0);
     }
 }

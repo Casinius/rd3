@@ -1,10 +1,10 @@
 //! 名义轮胎载荷工具。
 //!
 //! 历史：这里曾有一个简化的 Pacejka「魔术公式」`TireModel`（B/C/D 形状参数），
-//! 但车辆 `step()` 已完全改用 [`super::brush::BrushTire`]，`TireModel` 只被用来取
-//! `nominal_load_n`。为减少死代码，只保留这个名义载荷的推导。
+//! 但车辆 `step()` 已完全改用 [`crate::sim::tire::BrushTire`]，`TireModel` 只被
+//! 用来取 `nominal_load_n`。为减少死代码，只保留这个名义载荷的推导。
 
-use super::vehicle::CarParams;
+use crate::sim::vehicle::CarParams;
 
 /// 名义单轮载荷（N）：整车质量 × g / 4，作为载荷敏感的参考点。
 pub fn nominal_load_n(car: &CarParams) -> f32 {

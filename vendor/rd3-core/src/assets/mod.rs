@@ -287,7 +287,7 @@ impl TrackData {
 }
 
 impl crate::sim::SurfaceProbe for TrackData {
-    fn wheel_contact(&self, patch: &mut crate::sim::DiscPatch, scratch: &mut Vec<u32>) {
+    fn wheel_contact(&self, patch: &mut crate::sim::tire::geometry::DiscPatch, scratch: &mut Vec<u32>) {
         scratch.clear();
         let (min, max) = patch.bounds();
         self.bvh.query_aabb(min, max, scratch);
