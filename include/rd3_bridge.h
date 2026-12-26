@@ -62,11 +62,16 @@ typedef struct Rd3RaceSnapshot {
     uint32_t phase, player_index, laps;
     float countdown_s;
     double race_time_s;
-    /* Fixed grid order: gttu, bgtx, for1, 45gt (player). */
+    /* Grid order: gttu, bgtx, for1, selected player car. If the player takes
+       one of the AI cars, that AI seat is filled by 45gt instead. */
     Rd3RacerSnapshot cars[RD3_RACE_CARS];
 } Rd3RaceSnapshot;
 
 Rd3Race *rd3_race_create(const char *root, const char *track, uint32_t laps);
+/* Same as rd3_race_create, with a manifest car ID (e.g. "ecir") in the
+   player grid slot instead of the default "45gt". */
+Rd3Race *rd3_race_create_for_car(const char *root, const char *track, uint32_t laps,
+    const char *player_car);
 void rd3_race_destroy(Rd3Race *race);
 uintptr_t rd3_race_snapshot_size(void);
 int32_t rd3_race_snapshot(const Rd3Race *race, Rd3RaceSnapshot *out);

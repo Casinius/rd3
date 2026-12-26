@@ -55,7 +55,7 @@ fn main() {
         let wheel_torque = params.peak_torque_nm * reduction * DRIVETRAIN_EFFICIENCY / driven;
         let radius = params.wheel_radius(axle_wheel).max(0.05);
         let force_total = wheel_torque * driven / radius;
-        let mu = tire.mu_for_load(axle_load, nominal);
+        let mu = tire.mu_for_load(axle_load);
         let grip = mu * axle_load;
         let ratio = force_total / grip.max(1.0);
 

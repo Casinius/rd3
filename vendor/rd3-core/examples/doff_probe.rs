@@ -16,7 +16,7 @@ fn main() {
         println!("=== {} mass={} redline={} idle={} wtq={} r={} mu={} width={} class={:?} curve={}", id, v.params().mass_kg, v.params().redline_rad_s, v.params().idle_rad_s, v.params().peak_torque_nm, v.params().wheel_radius_avg(), br.profile.mu_peak, br.profile.width_m, br.profile.class, car.curve.is_some());
         println!("shape={:?}", v.params().torque_shape);
         let br=v.brush();
-        println!("peak_slip(3000)={} peak_slip(6000)={} peak_phi={} c_half={} width={} tread_k={}", br.peak_slip_ratio(3000.0, 3115.0), br.peak_slip_ratio(6000.0, 3115.0), br.shape_peak_phi, br.contact_half_length_m, br.profile.width_m, br.tread_stiffness_n_per_m2);
+        println!("peak_slip(3000)={} peak_slip(6000)={} peak_phi={} c_half={} width={} tread_k={}", br.peak_slip_ratio(3000.0), br.peak_slip_ratio(6000.0), br.shape_peak_phi, br.contact_half_length_m, br.profile.width_m, br.tread_stiffness_n_per_m2);
         // 直接扫 phi：峰值 phi 与 2x、3x 处的形状值（peak 应≈1）
         let pk = br.shape_peak_phi;
         println!("  shape(pk)={:.3} shape(2pk)={:.3} shape(3pk)={:.3} shape(5pk)={:.3}",

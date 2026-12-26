@@ -177,14 +177,30 @@ public:
             return;
         }
         renderRoot_ = renderRoot;
+        if (!LoadCarCatalog(renderRoot))
+            return;
+        if (const char* requested = std::getenv("RD3_CAR"); requested && *requested)
+        {
+            const std::string id(requested);
+            auto found = std::find(availableCars_.begin(), availableCars_.end(), id);
+            if (found == availableCars_.end())
+            {
+                ErrorExit(ea::string("RD3_CAR is not present in render manifest: ") + requested);
+                return;
+            }
+            selectedCarId_ = id;
+            selectedCarIndex_ = static_cast<size_t>(std::distance(availableCars_.begin(), found));
+        }
         std::vector<std::filesystem::path> trackChunks;
         std::filesystem::path carModel;
-        if (!ValidateAssetPair(canonicalAssetRoot, renderRoot, TRACK_ID, CAR_ID) ||
+        if (!ValidateAssetPair(canonicalAssetRoot, renderRoot, TRACK_ID, selectedCarId_.c_str()) ||
             !ResolveTrackChunks(renderRoot, TRACK_ID, trackChunks) ||
-            !ResolveCarModel(renderRoot, CAR_ID, carModel))
+            !ResolveCarModel(renderRoot, selectedCarId_.c_str(), carModel))
             return;
-        if (!ImportTrackChunks(renderRoot, trackChunks) || !ImportCar(carModel, CAR_ID, cars_.back()))
+        if (!ImportTrackChunks(renderRoot, trackChunks) ||
+            !ImportCar(carModel, selectedCarId_.c_str(), cars_.back()))
             return;
+        carSlotIds_[RD3_RACE_CARS - 1] = selectedCarId_;
 
         cameraNode_ = scene_->CreateChild("Camera");
         camera_ = cameraNode_->CreateComponent<Camera>();
@@ -204,7 +220,7 @@ public:
 
 private:
     static constexpr const char* TRACK_ID = "don1/rai";
-    static constexpr const char* CAR_ID = "45gt";
+    static constexpr const char* DEFAULT_CAR_ID = "45gt";
 
     bool ResetSession()
     {
@@ -213,17 +229,17 @@ private:
         ResetCameraRig();
         Rd3SteeringInfo steeringInfo{};
         if (rd3_steering_info_size() != sizeof(steeringInfo) ||
-            rd3_car_steering_info(assetRoot_.c_str(), CAR_ID, &steeringInfo) != 0)
+            rd3_car_steering_info(assetRoot_.c_str(), selectedCarId_.c_str(), &steeringInfo) != 0)
             return AssetErrorExit("Could not read vehicle steering limits");
         const float degrees = 180.0f / M_PI;
         std::printf("%s steering: reference +/-%.2f deg, right-lock FL %.2f FR %.2f deg (asset-derived, not verified real-car data)\n",
-            CAR_ID, steeringInfo.max_reference_rad * degrees,
+            selectedCarId_.c_str(), steeringInfo.max_reference_rad * degrees,
             steeringInfo.full_right_fl_rad * degrees, steeringInfo.full_right_fr_rad * degrees);
         hudPanel_->SetMinSize(560, raceMode_ ? 164 : 46);
         hudPanel_->SetSize(560, raceMode_ ? 164 : 46);
         if (raceMode_)
         {
-            race_.reset(rd3_race_create(assetRoot_.c_str(), TRACK_ID, 3));
+            race_.reset(rd3_race_create_for_car(assetRoot_.c_str(), TRACK_ID, 3, selectedCarId_.c_str()));
             Rd3RaceSnapshot initial{};
             if (!race_ || rd3_race_snapshot(race_.get(), &initial) != 0)
             {
@@ -233,27 +249,25 @@ private:
             session_.reset();
             if (initial.player_index != RD3_RACE_CARS - 1)
                 return AssetErrorExit("Unexpected player grid slot");
-            // Lazy imports are reused across race restarts and practice changes.
-            for (unsigned i = 0; i < initial.player_index; ++i)
+            // Slot IDs are cached across restarts; only changed cars are reimported.
+            for (unsigned i = 0; i < RD3_RACE_CARS; ++i)
             {
-                if (!cars_[i].root)
-                {
-                    const ea::string id(initial.cars[i].car_id);
-                    std::filesystem::path model;
-                    if (!ValidateAssetPair(assetRoot_, renderRoot_, TRACK_ID, id) ||
-                        !ResolveCarModel(renderRoot_, id, model) || !ImportCar(model, id, cars_[i]))
-                        return false;
-                }
+                const ea::string id(initial.cars[i].car_id);
+                if (!EnsureCarVisual(i, id))
+                    return false;
                 cars_[i].root->SetEnabledRecursive(true);
             }
             return ApplyRaceSnapshot(initial, 0.0f);
         }
 
         race_.reset();
-        for (unsigned i = 0; i < RD3_RACE_CARS - 1; ++i)
+        for (unsigned i = 0; i < RD3_RACE_CARS; ++i)
             if (cars_[i].root)
                 cars_[i].root->SetEnabledRecursive(false);
-        session_.reset(rd3_create(assetRoot_.c_str(), TRACK_ID, CAR_ID));
+        if (!EnsureCarVisual(RD3_RACE_CARS - 1, selectedCarId_.c_str()))
+            return false;
+        cars_.back().root->SetEnabledRecursive(true);
+        session_.reset(rd3_create(assetRoot_.c_str(), TRACK_ID, selectedCarId_.c_str()));
         Rd3Snapshot initial{};
         if (!session_ || rd3_snapshot(session_.get(), &initial) != 0)
         {
@@ -261,6 +275,79 @@ private:
             return false;
         }
         ApplySnapshot(initial, 0.0f);
+        return true;
+    }
+
+    bool EnsureCarVisual(unsigned slot, const ea::string& carId)
+    {
+        if (slot >= RD3_RACE_CARS || carId.empty())
+            return false;
+        const std::string id(carId.c_str());
+        if (cars_[slot].root && carSlotIds_[slot] == id)
+            return true;
+        if (cars_[slot].root)
+        {
+            cars_[slot].root->Remove();
+            cars_[slot] = CarVisual{};
+            carSlotIds_[slot].clear();
+        }
+        std::filesystem::path model;
+        if (!ValidateAssetPair(assetRoot_, renderRoot_, TRACK_ID, carId) ||
+            !ResolveCarModel(renderRoot_, carId, model) || !ImportCar(model, carId, cars_[slot]))
+        {
+            if (cars_[slot].root)
+            {
+                cars_[slot].root->Remove();
+                cars_[slot] = CarVisual{};
+            }
+            carSlotIds_[slot].clear();
+            return false;
+        }
+        carSlotIds_[slot] = id;
+        return true;
+    }
+
+    bool LoadCarCatalog(const std::filesystem::path& renderRoot)
+    {
+        availableCars_.clear();
+        JSONValue root;
+        if (!ReadJson(renderRoot / "manifest.json", root))
+            return false;
+        if (!root.Get("cars").IsArray())
+            return AssetErrorExit("Root manifest has no car list");
+        for (const JSONValue& car : root.Get("cars").GetArray())
+        {
+            if (!car.IsObject())
+                continue;
+            const ea::string id = car.Get("carId").GetString();
+            if (id.empty() || !car.Get("glbs").IsArray())
+                continue;
+            const auto& glbs = car.Get("glbs").GetArray();
+            if (glbs.empty() || !glbs.front().Get("path").IsString())
+                continue;
+            const ea::string modelRel = glbs.front().Get("path").GetString();
+            if (!IsSafeRelativePath(modelRel))
+                continue;
+            const auto modelPath = renderRoot / modelRel.c_str();
+            std::error_code existsEc;
+            if (!std::filesystem::is_regular_file(modelPath, existsEc) ||
+                !IsPathWithinRoot(renderRoot, modelPath))
+                continue;
+            availableCars_.push_back(id.c_str());
+        }
+        std::sort(availableCars_.begin(), availableCars_.end());
+        availableCars_.erase(std::unique(availableCars_.begin(), availableCars_.end()), availableCars_.end());
+        if (availableCars_.empty())
+            return AssetErrorExit("No selectable car models found in render manifest");
+        selectedCarId_ = DEFAULT_CAR_ID;
+        auto selected = std::find(availableCars_.begin(), availableCars_.end(), selectedCarId_);
+        if (selected == availableCars_.end())
+        {
+            selectedCarId_ = availableCars_.front();
+            selected = availableCars_.begin();
+        }
+        selectedCarIndex_ = static_cast<size_t>(std::distance(availableCars_.begin(), selected));
+        URHO3D_LOGINFO("Loaded {} selectable car models from manifest", availableCars_.size());
         return true;
     }
 
@@ -369,9 +456,10 @@ private:
         hud_->SetPosition(12, 9);
         hudPanel_->SetVisible(false);
 
-        mainMenu_ = CreatePanel("RD3", "Donington Park  |  45gt");
+        mainMenu_ = CreatePanel("RD3", "Donington Park");
         mainMenu_->SetAlignment(HA_LEFT, VA_CENTER);
         mainMenu_->SetPosition(32, 0);
+        AddCarSelector(mainMenu_);
         AddButton(mainMenu_, "Practice", URHO3D_HANDLER(Rd3Application, HandleStartPressed));
         AddButton(mainMenu_, "Race - 3 laps / 4 cars", URHO3D_HANDLER(Rd3Application, HandleRacePressed));
         AddButton(mainMenu_, "Quit", URHO3D_HANDLER(Rd3Application, HandleQuitPressed));
@@ -424,11 +512,11 @@ private:
         return panel;
     }
 
-    void AddButton(Window* panel, const ea::string& caption,
-        void (Rd3Application::*handler)(StringHash, VariantMap&))
+    void AddButton(UIElement* panel, const ea::string& caption,
+        void (Rd3Application::*handler)(StringHash, VariantMap&), int width = 386)
     {
         auto* button = panel->CreateChild<Button>();
-        button->SetMinSize(386, 42);
+        button->SetMinSize(width, 42);
         button->SetStyleAuto();
         auto* text = button->CreateChild<Text>();
         text->SetStyleAuto();
@@ -437,6 +525,44 @@ private:
         text->SetAlignment(HA_CENTER, VA_CENTER);
         text->SetTextAlignment(HA_CENTER);
         SubscribeToEvent(button, E_RELEASED, handler);
+    }
+
+    void AddCarSelector(Window* panel)
+    {
+        auto* row = panel->CreateChild<UIElement>();
+        row->SetMinSize(386, 42);
+        row->SetLayout(LM_HORIZONTAL, 8);
+        AddButton(row, "<", URHO3D_HANDLER(Rd3Application, HandlePrevCarPressed), 84);
+        carSelectLabel_ = row->CreateChild<Text>();
+        carSelectLabel_->SetStyleAuto();
+        carSelectLabel_->SetFont(GetSubsystem<ResourceCache>()->GetResource<Font>("Fonts/Anonymous Pro.ttf"), 15);
+        carSelectLabel_->SetAlignment(HA_CENTER, VA_CENTER);
+        carSelectLabel_->SetTextAlignment(HA_CENTER);
+        carSelectLabel_->SetMinSize(202, 42);
+        AddButton(row, ">", URHO3D_HANDLER(Rd3Application, HandleNextCarPressed), 84);
+        UpdateCarSelectLabel();
+    }
+
+    void UpdateCarSelectLabel()
+    {
+        if (!carSelectLabel_)
+            return;
+        ea::string text = ea::string("Car  ") + selectedCarId_.c_str() + "  (" +
+            ea::to_string(selectedCarIndex_ + 1) + "/" + ea::to_string(availableCars_.size()) + ")";
+        carSelectLabel_->SetText(text);
+    }
+
+    void CycleCar(int delta)
+    {
+        if (availableCars_.empty())
+            return;
+        const int count = static_cast<int>(availableCars_.size());
+        int next = (static_cast<int>(selectedCarIndex_) + delta) % count;
+        if (next < 0)
+            next += count;
+        selectedCarIndex_ = static_cast<size_t>(next);
+        selectedCarId_ = availableCars_[selectedCarIndex_];
+        UpdateCarSelectLabel();
     }
 
     void SetState(AppState state)
@@ -458,6 +584,8 @@ private:
 
     void HandleStartPressed(StringHash, VariantMap&) { StartMode(false); }
     void HandleRacePressed(StringHash, VariantMap&) { StartMode(true); }
+    void HandlePrevCarPressed(StringHash, VariantMap&) { CycleCar(-1); }
+    void HandleNextCarPressed(StringHash, VariantMap&) { CycleCar(1); }
     void HandleContinuePressed(StringHash, VariantMap&) { SetState(AppState::Driving); }
     void HandleMenuPressed(StringHash, VariantMap&) { SetState(AppState::MainMenu); }
     void HandleQuitPressed(StringHash, VariantMap&) { engine_->Exit(); }
@@ -1261,16 +1389,20 @@ private:
         for (unsigned i = 0; i < layout.wheel_count; ++i)
             if (!validatePrimitive(layout.wheel_primitives[i]))
                 return AssetErrorExit("Invalid/duplicate wheel primitive in car split");
-        // The core deliberately excludes detached WheelBlur faces (e.g. C5R).
-        // Do not require those faces to be animated or rendered, but reject any
-        // other uncovered geometry rather than silently mispartitioning a car.
+        // The core deliberately excludes detached WheelBlur faces (e.g. C5R)
+        // and stray wheel-material segments without tread (e.g. hnsx). Do not
+        // require those faces to be animated or rendered, but reject any other
+        // uncovered geometry rather than silently mispartitioning a car.
         for (unsigned i = 0; i < primitiveCount; ++i)
         {
             if (!seen[i])
             {
                 Material* material = source->GetMaterial(i);
-                if (!material || !material->GetName().to_lower().contains("wheelblur"))
-                    return AssetErrorExit("Car split leaves non-WheelBlur geometry uncovered");
+                const ea::string name = material ? material->GetName().to_lower() : ea::string();
+                const bool detachedWheel = name.contains("wheelblur") || name.contains("_wh0") ||
+                    name.contains("tread") || name.contains("wheel");
+                if (!detachedWheel)
+                    return AssetErrorExit("Car split leaves non-wheel geometry uncovered");
             }
         }
 
@@ -1435,6 +1567,11 @@ private:
     Camera* camera_{};
     std::filesystem::path renderRoot_;
     std::array<CarVisual, RD3_RACE_CARS> cars_{};
+    std::array<std::string, RD3_RACE_CARS> carSlotIds_{};
+    std::vector<std::string> availableCars_;
+    std::string selectedCarId_{DEFAULT_CAR_ID};
+    size_t selectedCarIndex_{};
+    Text* carSelectLabel_{};
     CameraMode cameraMode_{CameraMode::Chase};
     bool cameraInitialized_{};
     Vector3 smoothedLook_{Vector3::ZERO};

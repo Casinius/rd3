@@ -532,7 +532,7 @@ fn default_camber_thrust() -> f32 {
 }
 
 fn default_camber_gain() -> f32 {
-    2.2
+    0.6
 }
 
 /// 组装一台车的完整轮胎档案。
@@ -541,7 +541,7 @@ fn default_camber_gain() -> f32 {
 pub fn build_profile(car_id: &str, measured: Option<(f32, f32)>) -> TireProfile {
     let hint = tire_hint(car_id);
     let class = hint.as_ref().map_or(TireClass::Street, |h| h.class);
-    let (mu, cx, cy, _relax) = class.brush_params();
+    let (mu, cx, cy, _) = class.brush_params();
     let (relax_long, relax_lat) = class.relaxation_lengths();
     let load_sens = class.load_sensitivity();
 

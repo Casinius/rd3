@@ -2,7 +2,7 @@
 use glam::Vec3;
 use rd3_core::{
     assets::AssetRoot,
-    sim::{FlatGround, SUBSTEP_HZ, Vehicle, VehicleState, nominal_load_n},
+    sim::{FlatGround, SUBSTEP_HZ, TireInput, Vehicle, VehicleState, nominal_load_n},
 };
 use std::{
     fs,
@@ -70,14 +70,14 @@ fn main() -> std::io::Result<()> {
         for k in [0.0, 0.02, 0.04, 0.08] {
             for i in 0..=1200 {
                 let angle = i as f32 * 0.01;
-                let f = tire.force(
-                    k * SPEED,
-                    -angle.to_radians().tan() * SPEED,
-                    SPEED,
+                let f = tire.steady_force(TireInput {
+                    v_long: k * SPEED,
+                    v_lat: -angle.to_radians().tan() * SPEED,
+                    wheel_surface_speed: SPEED,
                     fz,
-                    1.0,
-                    nominal,
-                );
+                    surface_mu_scale: 1.0,
+                    camber_rad: 0.0,
+                });
                 writeln!(
                     curves,
                     "{ratio},{fz},{k},{angle},{},{},{},{}",
@@ -87,7 +87,14 @@ fn main() -> std::io::Result<()> {
         }
         for i in 1..=2500 {
             let k = i as f32 * 0.0001;
-            let f = tire.force(k * SPEED, -0.0, SPEED, fz, 1.0, nominal);
+            let f = tire.steady_force(TireInput {
+                v_long: k * SPEED,
+                v_lat: -0.0,
+                wheel_surface_speed: SPEED,
+                fz,
+                surface_mu_scale: 1.0,
+                camber_rad: 0.0,
+            });
             writeln!(
                 curves,
                 "{ratio},{fz},{k},0,{},{},{},{}",
@@ -121,14 +128,14 @@ fn main() -> std::io::Result<()> {
         let peak = (0..=3000)
             .map(|j| {
                 let angle = j as f32 * 0.01;
-                let f = tire.force(
-                    0.0,
-                    -SPEED * angle.to_radians().tan(),
-                    SPEED,
+                let f = tire.steady_force(TireInput {
+                    v_long: SPEED,
+                    v_lat: -SPEED * angle.to_radians().tan(),
+                    wheel_surface_speed: SPEED,
                     fz,
-                    1.0,
-                    nominal,
-                );
+                    surface_mu_scale: 1.0,
+                    camber_rad: 0.0,
+                });
                 (angle, -f.fy)
             })
             .max_by(|a, b| a.1.total_cmp(&b.1))
@@ -144,7 +151,14 @@ fn main() -> std::io::Result<()> {
         )?;
     }
     for vy in [-1e-5, -0.0, 0.0, 1e-5] {
-        let f = tire.force(0.01 * SPEED, -vy, SPEED, nominal, 1.0, nominal);
+        let f = tire.steady_force(TireInput {
+            v_long: 0.01 * SPEED,
+            v_lat: -vy,
+            wheel_surface_speed: SPEED,
+            fz: nominal,
+            surface_mu_scale: 1.0,
+            camber_rad: 0.0,
+        });
         println!("k=1% vlat={vy:+} m/s Fy={:+.5} N Mz={:+.6} Nm", f.fy, f.mz);
     }
     let mut fleet = csv("fleet.csv");
@@ -157,7 +171,14 @@ fn main() -> std::io::Result<()> {
         let (slip, mu) = (0..=10000)
             .map(|j| {
                 let s = j as f32 * 0.0001;
-                let f = t.force(s * SPEED, 0.0, SPEED, fz, 1.0, fz);
+                let f = t.steady_force(TireInput {
+                    v_long: s * SPEED,
+                    v_lat: 0.0,
+                    wheel_surface_speed: SPEED,
+                    fz,
+                    surface_mu_scale: 1.0,
+                    camber_rad: 0.0,
+                });
                 (s, f.fx / fz)
             })
             .max_by(|a, b| a.1.total_cmp(&b.1))

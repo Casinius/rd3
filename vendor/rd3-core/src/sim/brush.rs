@@ -1,4 +1,4 @@
-//! 刷子轮胎模型（brush model）+ TMeasy 低速域处理。
+//! 刷子轮胎模型（brush model）。
 //!
 //! # 为什么是刷子而不是 Magic Formula
 //!
@@ -9,65 +9,59 @@
 //! 3. 剪切从印迹前端开始累积，到尾端最大；局部剪力 `q_x = c_p·s_x`
 //! 4. 当 `|q| > μ·q_z` 时局部开始滑动 → **积分出整条力-滑移曲线**
 //!
-//! 这样得到的曲线**自带峰值与衰减**。纵向/侧向各有峰值滑移阈值、峰值力和
-//! 峰值后衰减；侧向峰值用 `lat_mu_scale` 压低，组合滑移用力椭圆裁剪。
-//! 组合滑移是自然产生的，不是事后打补丁。
+//! 这样得到的曲线**自带峰值与衰减**。组合滑移是自然产生的，不是事后打补丁。
 //!
-//! 推导结果（Pacejka《Tire and Vehicle Dynamics》§3.3，Rill TMeasy 同源）：
+//! # 统一低速模型（无速度分母、无 stick/slide 模式机）
+//!
+//! 胎面切向变形 `u = [u_long, u_lat]`（m）按一阶松弛更新：
 //!
 //! ```text
-//! 令 σ = 归一化滑移（纵向用 slip ratio，侧向用 tan(α)）
-//!     σ_sl,long = 3·μ·Fz / (4·c_p,long·a·w)
-//!     σ_sl,lat  = 3·μ·lat_mu_scale·Fz / (4·c_p,lat·a·w)
-//!     Fx0 = μFz·shape_long(|s_x|/σ_sl,long)
-//!     Fy0 = μ·lat_mu_scale·Fz·shape_lat(|s_y|/σ_sl,lat)
-//!     |F| 按 (Fx0/Fx_max, Fy0/Fy_max) 的力椭圆裁剪
-//!
-//! φ < 1（附着区，部分滑动）：
-//!     F = μ·Fz·(φ·(3-3φ+φ³) ... )  ← 三次多项式
-//! φ ≥ 1（全滑移）：
-//!     F = μ·Fz
+//! du/dt = v_slip - (|v_long| / L) · u
+//! ⇒ u[n+1] = (u[n] + dt·v_slip) / (1 + dt·|v_long|/L)
 //! ```
 //!
-//! # TMeasy 的低速域补丁
-//!
-//! 纯刷子在 `v→0` 时 `σ = v_slip/|v|` 发散。TMeasy 的做法是把速度域分三段：
-//!
-//! * `v > v_lim`（如 2 m/s）：正常刷子
-//! * `v_skin < v < v_lim`：滑移量按速率平滑过渡到"力形式"（用速度差直接算力）
-//! * `v < v_skin`（如 0.2 m/s）：完全用静摩擦（力与速度成正比，等效阻尼）
-//!
-//! 这样静止、发车、原地打滑都不会发散。
+//! 归一化滑移直接取 `s = u / L`，**不再除以任何速度分母**，因此
+//! `v_long → 0` 时不会发散：静止/微速蠕行时 `u` 积分实际的滑移位移，
+//! 到达滑移平台；稳态滚动时 `u/L = v_slip/|v_long|` 与纯滑移定义一致。
+//! 深滑移时 `φ` 被径向限制在 `PHI_CAP` 内，保证状态有界。
 
 use glam::Vec3;
 
 use crate::tire_profile::TireProfile;
 
-/// 归一化分母的下限（m/s）。只用于低速 Mz 渐入等非滑移分母用途。
-pub(crate) const V_MIN: f32 = 2.0;
+/// 深滑移归一化滑移上限（径向限制）。
+const PHI_CAP: f32 = 4.0;
 
-/// 低速滑移正则化常数 V0（m/s）。
-///
-/// 滑移分母取 `√(Vx² + V0²)`，等价于 `σ_eff = σ·Vx/√(Vx²+V0²)`：
-/// 低速时滑移量平滑衰减，而不是被 `max(|Vx|, V_MIN)` 硬截断，
-/// 消除了分母在 |Vx|=V_MIN 处的斜率突变（旧式左导数 0、右导数 1）。
-/// V0 取 1.5 m/s：文献建议 0.1–0.5，但 1 kHz 显式自由轮
-/// 在更低 V0 下会重现已知的 ±f_max 符号翻转（见 tests/tire_transient.rs
-/// 的 standstill_free_wheel_force_is_bounded），1.5 是实测稳定的下限量级。
-pub(crate) const SLIP_V0: f32 = 1.5;
+/// 轮胎的输入（一次力计算所需的全部量）。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TireInput {
+    /// 轮胎中心纵向速度（m/s，前进为正）
+    pub v_long: f32,
+    /// 轮胎中心侧向速度（m/s，右为正）
+    pub v_lat: f32,
+    /// 轮面线速度 ω·R（m/s，前进为正）
+    pub wheel_surface_speed: f32,
+    /// 法向载荷（N）
+    pub fz: f32,
+    /// 路面 × 温度等表面附着倍率（不含轮胎 mu_peak）
+    pub surface_mu_scale: f32,
+    /// 外倾角（rad，正 = 顶部向右倾，车辆约定）
+    pub camber_rad: f32,
+}
 
-/// 接近停车（车轮基本不滚动）的最大轮上纵向速度（m/s）。
-///
-/// 只有在这个域内才用弹塑性 stick/塑性平台；滚动时 `u` 的 Dahl
-/// 松弛项承担接触印迹对流，必须保留，否则稳态 brush 力曲线会被破坏。
-/// 注意这是轮上 `v_long`，不是车体绝对速度。
-pub(crate) const V_LOW: f32 = 0.02;
+/// 胎面切向变形状态（刷毛挠度，m，`[long, lat]`）。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TirePatchState {
+    pub u: [f32; 2],
+}
 
-/// stick 下允许弹性积分的最大滑移速度（m/s）。超过即退出 stick 走 Dahl。
-pub(crate) const V_BREAKAWAY: f32 = 0.01;
-
-/// 滑动状态下重新进入 stick 的最大滑移速度（m/s）。
-pub(crate) const V_RESTICK: f32 = 0.001;
+/// 一次步进的结果。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TireResponse {
+    pub force: TireForce,
+    /// dFx/d(归一化纵向滑移 sx)，供车轮隐式更新用。
+    pub dfx_ds: f32,
+}
 
 /// 刷子模型的本体。
 ///
@@ -75,6 +69,8 @@ pub(crate) const V_RESTICK: f32 = 0.001;
 #[derive(Debug, Clone, Copy)]
 pub struct BrushTire {
     pub profile: TireProfile,
+    /// 名义单轮载荷（N）。刷毛刚度与载荷敏感都以它为基准。
+    pub nominal_fz: f32,
     /// **名义载荷下的参考**接触印迹半长 `a₀`（m）。由轮胎尺寸估：
     /// `a₀ ≈ 0.35·sqrt(width·2·radius)`；实际半长随载荷变化见
     /// [`Self::contact_half_length_at`]。
@@ -116,11 +112,10 @@ pub struct TireForce {
 impl BrushTire {
     /// 用轮胎档案与**名义单轮载荷**（N）构造刷子模型。
     ///
-    /// `nominal_fz` 必须与运行时传给 `mu_for_load` / `contact_half_length_at` /
-    /// `peak_slip_ratio` 的名义载荷是同一个基准（vehicle 侧取
-    /// `mass * g / 4`）：刷毛刚度按该载荷反解，使名义载荷处峰值滑移达到
-    /// 设计值 `shape_peak_phi / Cx`。旧实现这里硬编码 3500 N，而运行时用
-    /// 车重/4，导致轻车（~1000 kg → 2450 N）的峰值滑移被系统性压低。
+    /// `nominal_fz` 必须与运行时传给 [`Self::mu_for_load`] /
+    /// [`Self::contact_half_length_at`] / [`Self::peak_slip_ratio`] 的基准一致
+    /// （vehicle 侧取 `mass * g / 4`）：刷毛刚度按该载荷反解，使名义载荷处
+    /// 峰值滑移达到设计值。
     pub fn new(profile: TireProfile, nominal_fz: f32) -> Self {
         let nominal_fz = if nominal_fz.is_finite() && nominal_fz > 1.0 {
             nominal_fz
@@ -136,8 +131,6 @@ impl BrushTire {
         // 刷毛刚度：把「无量纲刷子刚度 Cx」换算成物理的 c_p。
         // 刷子模型里峰值滑移 σ_peak ≈ 3·μ·Fz / (4·c_p·a·w)，在名义载荷
         // fz = nominal_fz、a = a0 处反解 c_p，使 σ_sl = 1/Cx（未乘形状峰值）。
-        // 这里用 profile 的 Cx 直接定 c_p，保证不同胎的峰值位置符合类别；
-        // 关键是名义载荷基准与运行时一致。
         let sigma_peak_long = 1.0 / profile.brush_stiffness_long.max(1.0);
         let sigma_peak_lat = 1.0 / profile.brush_stiffness_lat.max(1.0);
         let tread_stiffness_n_per_m2 = 3.0 * profile.mu_peak * nominal_fz
@@ -147,6 +140,7 @@ impl BrushTire {
 
         let mut tire = Self {
             profile,
+            nominal_fz,
             contact_half_length_m,
             tread_stiffness_n_per_m2,
             tread_stiffness_lat_n_per_m2,
@@ -157,7 +151,6 @@ impl BrushTire {
         };
 
         // 找解析形状的峰值：归一化到峰值 1.0 后，μ_peak 才是实际峰值抓地。
-        // （之前这一层是五点式/PCHIP 重采样；现在直接在力里用解析式。）
         let mut best = (0.0f32, 0.0f32);
         let mut phi = 0.0f32;
         while phi <= 4.0 {
@@ -184,24 +177,37 @@ impl BrushTire {
         tire
     }
 
+    /// 纵向松弛长度（m）：`L_long`（来自 profile，钳到有效范围）。
+    pub fn relax_length_long(&self) -> f32 {
+        let l = self.profile.relaxation_length_long_m;
+        if l.is_finite() {
+            l.clamp(0.02, 1.0)
+        } else {
+            0.12
+        }
+    }
+
+    /// 侧向松弛长度（m）：`L_lat`（来自 profile，钳到有效范围）。
+    pub fn relax_length_lat(&self) -> f32 {
+        let l = self.profile.relaxation_length_lat_m;
+        if l.is_finite() {
+            l.clamp(0.02, 1.0)
+        } else {
+            0.18
+        }
+    }
+
     /// 当前载荷下的接触印迹半长（m）。
     ///
-    /// 接触印迹半长随载荷温和增长：`a = a₀·(Fz/Fz_nom)^0.25`，
-    /// 在参考载荷处等于 [`Self::contact_half_length_m`]。指数 0.25 而非
-    /// 几何平方根，是因为轮胎高度非线性：印迹长度实测增长远慢于
-    /// 线性载荷，取 1/4 次幂既表达随载增长，又不会让轻/重载的峰值
-    /// 滑移差被放大。`Fz/Fz_nom` 夹在 `[0.25, 4]`（对应 0.71–1.41×
-    /// 印迹长度）内，避免悬空/极端冲击把印迹拉到不物理的尺寸；输出再夹到
-    /// 绝对范围 `0.02–0.60 m`。
-    pub fn contact_half_length_at(&self, fz: f32, nominal_fz: f32) -> f32 {
-        let ratio = (fz.max(1.0) / nominal_fz.max(1.0)).clamp(0.25, 4.0);
+    /// `a = a₀·(Fz/Fz_nom)^0.25`，`Fz/Fz_nom` 夹在 `[0.25, 4]`，输出夹到
+    /// `0.02–0.60 m`。
+    pub fn contact_half_length_at(&self, fz: f32) -> f32 {
+        let ratio = (fz.max(1.0) / self.nominal_fz.max(1.0)).clamp(0.25, 4.0);
         let scale = ratio.powf(0.25).clamp(0.5, 2.0);
         (self.contact_half_length_m * scale).clamp(0.02, 0.60)
     }
 
     /// 归一化形状：峰值归一化到 1.0 的 `F/(μ·Fz)`。
-    ///
-    /// 这是唯一的力-滑移形状来源；不再经过五点锚点/PCHIP。
     pub fn normalized_shape(&self, phi: f32) -> f32 {
         (self.analytic_shape(phi.max(0.0)) / self.shape_peak).clamp(0.0, 1.0)
     }
@@ -212,9 +218,6 @@ impl BrushTire {
     }
 
     /// Stribeck 摩擦衰减因子（纵向）：`fade = 1 - drop·min(φ/φ_fade, 1)²`。
-    ///
-    /// 这是二维刷子局部滑动区的摩擦上限比：附着区仍是静摩擦 `μ_s`，
-    /// 滑动区降到 `μ_k = μ_s · fade`。`drop` 按 `TireClass` 给定。
     fn fade_long(&self, phi: f32) -> f32 {
         use crate::tire_profile::TireClass::*;
         let (drop, phi_fade) = match self.profile.class {
@@ -247,30 +250,11 @@ impl BrushTire {
     }
 
     /// 二维稳态刷子纯轴向形状（未归一化），返回 `F/(μ·Fz)`。
-    ///
-    /// # 二维刷子推导
-    ///
-    /// 印迹坐标 `y∈[-1,1]`，抛物线法向压力 `p(y)=(3/4)(1-y²)`。
-    /// 局部刷毛剪切与驻点相对滑移成正比：对轴向归一化滑移
-    /// `φ = s / σ_sl`，局部沿印迹的剪切利用率是 `r(y)=2φ/(1-y)`。
-    /// 局部摩擦上限是 `μ_s·p(y)`，滑动区（`r>1`）的摩擦降到
-    /// `μ_s·fade(φ)·p(y)`。对 `y` 积分（驻点区线性 + 滑动区常数）得：
-    ///
-    /// ```text
-    /// 令 k = 2φ, K = k/fade
-    /// y∈[-1, 1-K] 驻点：∫(3/4)(1-y²)·k/(1-y) dy = (3/8)(2-K)²·k
-    /// y∈[1-K, 1] 滑动：∫(3/4)(1-y²)·fade dy = fade·((3/4)K² - K³/4)
-    /// ```
-    ///
-    /// `K ≥ 2` 时整条印迹滑动，形状退化为 `fade`。无 fade 时该积分
-    /// 精确等于 Fiala 刷子的 `3φ-3φ²+φ³`。峰值在附着区内部
-    /// （φ≈0.75–0.81），随后按滑动区扩张自然下降，得到 `μs/μk≈1.1–1.4`。
     fn analytic_shape(&self, phi: f32) -> f32 {
         self.pure_brush_shape(phi, self.fade_long(phi.max(0.0)))
     }
 
-    /// 侧向解析形状：同一二维刷子积分，但用侧向 Stribeck 衰减因子
-    /// （峰值后掉得更明显）；峰值大小由 `Fy_max = μ·lat_mu_scale·Fz` 控制。
+    /// 侧向解析形状。
     fn analytic_shape_lat(&self, phi: f32) -> f32 {
         self.pure_brush_shape(phi, self.fade_lat(phi.max(0.0)))
     }
@@ -292,30 +276,19 @@ impl BrushTire {
     }
 
     /// 纵向峰值附着对应的滑移率（无量纲），供牵引力控制把轮胎稳在峰值附近。
-    ///
-    /// `phi_peak = shape_peak_phi`（构造时在 φ 上扫描得到），而
-    /// `phi = (v_slip / denom) / sigma_sl_long`，高速时 `denom ≈ |v_x|`，
-    /// 因此 `slip_ratio_peak ≈ shape_peak_phi * sigma_sl_long`。
-    pub fn peak_slip_ratio(&self, fz: f32, nominal_fz: f32) -> f32 {
+    pub fn peak_slip_ratio(&self, fz: f32) -> f32 {
         if fz <= 1.0 {
             return 0.1;
         }
-        let f_max = self.mu_for_load(fz, nominal_fz) * fz;
-        let a = self.contact_half_length_at(fz, nominal_fz);
-        let sigma_sl =
-            (3.0 * f_max / self.contact_area_at(a).max(1.0)).max(1e-3);
+        let f_max = self.mu_for_load(fz) * fz;
+        let a = self.contact_half_length_at(fz);
+        let sigma_sl = (3.0 * f_max / self.contact_area_at(a).max(1.0)).max(1e-3);
         (self.shape_peak_phi * sigma_sl).clamp(0.02, 0.5)
     }
 
-    /// 带 camber 修正的侧向/纵向峰值比例（含 `lat_mu_scale` 与 1.2 上限）。
+    /// 带 camber 修正的侧向峰值 μ 比例（含 `lat_mu_scale` 与 1.2 上限）。
     ///
-    /// * 负 camber（顶部内倾，γ<0）：印迹压力分布被拉平，侧向峰值附着上升，
-    ///   `gain = 1 + camber_gain · min(-γ, 0.12)`；
-    /// * 正 camber（γ>0）：印迹被压窄，侧向峰值附着下降，
-    ///   `gain = max(1 - camber_gain · min(γ, 0.12), 0.5)`（下限 0.5 防极端）；
-    /// * 最终 `lat_mu = clamp(lat_mu_scale * gain, 0, 1.2)`。
-    ///
-    /// 两处（滑移力与组合裁剪）必须共用这一函数，保证摩擦椭圆一致。
+    /// 滑移侧向力与摩擦椭圆裁剪必须共用这一函数，保证椭圆一致。
     fn lat_mu_with_camber(&self, camber_rad: f32) -> f32 {
         let camber = if camber_rad.is_finite() {
             camber_rad.clamp(-0.12, 0.12)
@@ -330,37 +303,13 @@ impl BrushTire {
         (self.profile.lat_mu_scale * gain).clamp(0.0, 1.2)
     }
 
-    /// 载荷修正后的有效 μ。
-    ///
-    /// `μ_eff = μ_peak · (Fz/Fz_nom)^-k`。这是刷子模型必须的：
-    /// 没有它，载荷转移不会降低总抓地，车在弯里会"越压越抓"，不符合实际。
-    pub fn mu_for_load(&self, fz: f32, nominal_fz: f32) -> f32 {
-        let ratio = (fz.max(1.0) / nominal_fz.max(1.0)).max(0.05);
+    /// 载荷修正后的有效 μ：`μ_eff = μ_peak·(Fz/Fz_nom)^-k`。
+    pub fn mu_for_load(&self, fz: f32) -> f32 {
+        let ratio = (fz.max(1.0) / self.nominal_fz.max(1.0)).max(0.05);
         self.profile.mu_peak * ratio.powf(-self.profile.load_sensitivity)
     }
 
-    /// 滑移归一化分母（m/s）：`√(v_x² + SLIP_V0²)`。
-    ///
-    /// 低速正则化 `σ_eff = σ·Vx/√(Vx²+V0²)` 的等价分母形式：
-    /// `σ = v_slip/Vx` 时 `σ_eff = v_slip/√(Vx²+V0²)`。
-    /// 对 |Vx| 远大于 V0 的高速情形分母≈|Vx|，与旧 `max(|Vx|, V_MIN)` 一致；
-    /// 低速时平滑趋于 V0 而非硬平台。
-    ///
-    /// **低速时间常数是近似**：松弛时间常数 `τ_i = L_i / denom =
-    /// L_i / √(v_long² + V0²)`（i = 纵/侧）。高速 `τ_i ≈ L_i/|v_long|`；
-    /// `|v_long| ≪ V0=1.5 m/s` 时 `τ_i → L_i/V0`，即时间常数被 V0 托底而
-    /// 不会随 v→0 发散。这是数值正则化取舍（显式 1 kHz 在极小速度下
-    /// 需要），**不是**真实的低速松弛物理；`|v_long| < V_LOW=0.02` 时另有
-    /// 独立的弹塑性 stick 分支。
-    pub fn slip_denominator(v_x: f32) -> f32 {
-        v_x.hypot(SLIP_V0)
-    }
-
-    /// 接触面积（N/m 换算用）。纵向 `sigma_sl` 用本方法，侧向用
-    /// [`Self::contact_area_lat_at`]。
-    ///
-    /// 注意：这里把印迹两侧和胎宽都算进来，得到 `4·c_p·a·w`；
-    /// 部分教材把宽度/两侧因子合并进 `c_p` 定义，所以常数因子看起来不同。
+    /// 接触面积换算（纵/侧共享）。
     fn contact_area_for(&self, stiffness: f32, half_length_m: f32) -> f32 {
         2.0 * stiffness * half_length_m * self.profile.width_m * 2.0
     }
@@ -373,297 +322,55 @@ impl BrushTire {
         self.contact_area_for(self.tread_stiffness_lat_n_per_m2, half_length_m)
     }
 
-    /// 峰值摩擦对应的切向变形 `u_yield`（m），纵向/侧向分别用各自的 `L`。
-    ///
-    /// 在 `phi = shape_peak_phi` 处 brush 力达到 `f_max`，因此
-    /// `u_yield = shape_peak_phi · L · sigma_sl`（纵/侧各自的 `L`）。`denom`
-    /// 在 `phi = u/(L·sigma_sl)` 中抵消，所以这里不需要传 `v_x`。
-    pub(crate) fn breakaway_deflections(
-        &self,
-        fz: f32,
-        surface_mu: f32,
-        nominal_fz: f32,
-        relaxation_length_long_m: f32,
-        relaxation_length_lat_m: f32,
-    ) -> [f32; 2] {
-        if !fz.is_finite()
-            || fz <= 1.0
-            || !surface_mu.is_finite()
-            || !relaxation_length_long_m.is_finite()
-            || !relaxation_length_lat_m.is_finite()
-        {
-            return [0.0; 2];
-        }
-        let f_max = self.mu_for_load(fz, nominal_fz) * surface_mu * fz;
-        if !f_max.is_finite() || f_max <= 0.0 {
-            return [0.0; 2];
-        }
-        let f_max_lat = f_max * self.profile.lat_mu_scale.clamp(0.0, 1.5);
-        let a = self.contact_half_length_at(fz, nominal_fz);
+    /// 归一化纵/侧滑移上限（`sigma_sl`）与峰值力，供力计算与状态限幅共用。
+    fn slip_scales(&self, fz: f32, surface_mu_scale: f32, camber_rad: f32) -> (f32, f32, f32) {
+        let mu = self.mu_for_load(fz) * surface_mu_scale;
+        let f_max = mu * fz;
+        let f_max_lat = f_max * self.lat_mu_with_camber(camber_rad);
+        let a = self.contact_half_length_at(fz);
         let sigma_long = (3.0 * f_max / self.contact_area_at(a).max(1.0)).max(1e-3);
         let sigma_lat = (3.0 * f_max_lat / self.contact_area_lat_at(a).max(1.0)).max(1e-3);
-        [
-            (self.shape_peak_phi * relaxation_length_long_m * sigma_long).max(0.0),
-            (self.shape_peak_phi_lat * relaxation_length_lat_m * sigma_lat).max(0.0),
-        ]
+        (sigma_long, sigma_lat, f_max)
     }
 
-    /// 纵向屈服变形；保留旧接口给纵向单测/诊断用。
-    #[cfg(test)]
-    pub(crate) fn breakaway_deflection(
+    /// 统一力计算：输入无量纲滑移 `sx = u_long/L_long`、`sy = u_lat/L_lat`。
+    ///
+    /// * 滑移力由二维刷子逐 y 积分（各向异性椭圆 + Stribeck 衰减）得到；
+    /// * 叠加 camber thrust `-camber_thrust_coeff·γ·Fz`（与 vehicle 侧符号一致）；
+    /// * 最后把 (Fx, Fy) 限制在 `(f_max, f_max_lat)` 各向异性椭圆内（唯一裁剪）。
+    /// * Mz 由侧向归一化滑移直接给出拖距：`trail = a/3·(1-s)²`，`Mz = -Fy·trail`。
+    pub fn force_from_normalized_slip(
         &self,
+        sx: f32,
+        sy: f32,
         fz: f32,
-        surface_mu: f32,
-        nominal_fz: f32,
-        relaxation_length_long_m: f32,
-        relaxation_length_lat_m: f32,
-    ) -> f32 {
-        self.breakaway_deflections(
-            fz,
-            surface_mu,
-            nominal_fz,
-            relaxation_length_long_m,
-            relaxation_length_lat_m,
-        )[0]
-    }
-
-    /// 低速弹塑性 Dahl 的切向状态更新。
-    ///
-    /// * 接近停车（`|v_long| < V_LOW`）：stick 下 `u += v_slip·dt`；
-    ///   若试探越过 `u_yield`，或 `|v_slip| > V_BREAKAWAY`，退出 stick。
-    /// * 退出后走原 Dahl 半隐式松弛；`|v_slip| <= V_RESTICK` 且
-    ///   `|u| <= u_yield` 时重新进入 stick。
-    /// * 滚动（`|v_long| >= V_LOW`）：提前返回原 Dahl，稳态曲线与改动前
-    ///   逐位一致。
-    ///
-    /// 已知取舍：5 mm/s 级滑移破断后 Dahl 稳态 `u` 只有屈服变形的百分之几，
-    /// 力会掉到峰值附近以下。近峰值塑性平台在 1 kHz 显式自由轮上会产生
-    /// ±f_max 的符号翻转，需要半隐式/约束求解；本轮不引入。
-    ///
-    /// `v_slip` 的顺序与现有状态一致：`[v_sx, -v_lat]`。
-    ///
-    /// 纵/侧分别用 `relaxation_length_long_m` / `relaxation_length_lat_m`
-    /// 两个时间常数：`decay_i = 1 + dt·denom/L_i`。注意 `denom =
-    /// √(v_long²+V0²)`，所以低速时 `τ_i=L_i/denom` 被 `V0=1.5 m/s` 托底到
-    /// `L_i/V0`（数值正则化近似，不是真实低速松弛物理）。
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn update_deflection(
-        u: &mut [f32; 2],
-        stuck: &mut bool,
-        v_slip: [f32; 2],
-        v_long: f32,
-        fz: f32,
-        dt: f32,
-        denom: f32,
-        relaxation_length_long_m: f32,
-        relaxation_length_lat_m: f32,
-        brush: &BrushTire,
-        nominal_fz: f32,
-        surface_mu: f32,
-    ) -> [f32; 2] {
-        let l_long = if relaxation_length_long_m.is_finite() {
-            relaxation_length_long_m.clamp(0.02, 1.0)
-        } else {
-            0.12
-        };
-        let l_lat = if relaxation_length_lat_m.is_finite() {
-            relaxation_length_lat_m.clamp(0.02, 1.0)
-        } else {
-            0.18
-        };
-        if !fz.is_finite() || fz <= 1.0 || !dt.is_finite() || dt <= 0.0 {
-            *u = [0.0; 2];
-            *stuck = false;
-            return [0.0; 2];
-        }
-        let denom = if denom.is_finite() && denom > 0.0 {
-            denom
-        } else {
-            SLIP_V0
-        };
-        let v_slip = [
-            if v_slip[0].is_finite() {
-                v_slip[0]
-            } else {
-                0.0
-            },
-            if v_slip[1].is_finite() {
-                v_slip[1]
-            } else {
-                0.0
-            },
-        ];
-        let standstill = v_long.is_finite() && v_long.abs() < V_LOW;
-
-        // 滚动路径必须完全保留原 Dahl：不计算屈服面、不 clamp，也不改
-        // `u` 的运算顺序。这样高速稳态与改动前逐位一致，且省掉每轮
-        // 6 次 `mu_for_load`/`powf`。
-        if !standstill {
-            *stuck = false;
-            // τ_long = l_long / denom, τ_lat = l_lat / denom；
-            // denom=√(v_long²+V0²) 使低速 τ 被 V0 托底（数值近似，见 slip_denominator）。
-            let decay_long = 1.0 + dt * denom / l_long;
-            let decay_lat = 1.0 + dt * denom / l_lat;
-            u[0] = (u[0] + dt * v_slip[0]) / decay_long;
-            u[1] = (u[1] + dt * v_slip[1]) / decay_lat;
-            if !u[0].is_finite() || !u[1].is_finite() {
-                *u = [0.0; 2];
-                *stuck = false;
-            }
-            return [
-                u[0] / l_long * denom,
-                u[1] / l_lat * denom,
-            ];
-        }
-
-        let [u_yield_long, u_yield_lat] = brush.breakaway_deflections(
-            fz,
-            surface_mu,
-            nominal_fz,
-            l_long,
-            l_lat,
-        );
-        if u_yield_long <= 0.0 || u_yield_lat <= 0.0 {
-            *u = [0.0; 2];
-            *stuck = false;
-            return [0.0; 2];
-        }
-        let slip_speed = v_slip[0].hypot(v_slip[1]);
-        let normalized_yield = |x: f32, y: f32| (x / u_yield_long).hypot(y / u_yield_lat);
-
-        // 屈服面只约束接近停车的弹塑性状态；椭圆半径按纵/侧各自的 u_yield。
-        let q0 = normalized_yield(u[0], u[1]);
-        if q0 > 1.0 {
-            u[0] /= q0;
-            u[1] /= q0;
-            *stuck = false;
-        }
-
-        if *stuck {
-            if slip_speed <= V_BREAKAWAY {
-                let trial = [u[0] + dt * v_slip[0], u[1] + dt * v_slip[1]];
-                let q = normalized_yield(trial[0], trial[1]);
-                if q <= 1.0 {
-                    *u = trial;
-                } else {
-                    // 归一化径向回映到屈服椭圆后退出 stick，走稳定 Dahl。
-                    u[0] = trial[0] / q;
-                    u[1] = trial[1] / q;
-                    *stuck = false;
-                }
-            } else {
-                // 滑移速度超过 stick 域：直接退出，走稳定 Dahl。
-                *stuck = false;
-            }
-        }
-
-        if !*stuck {
-            let decay_long = 1.0 + dt * denom / l_long;
-            let decay_lat = 1.0 + dt * denom / l_lat;
-            u[0] = (u[0] + dt * v_slip[0]) / decay_long;
-            u[1] = (u[1] + dt * v_slip[1]) / decay_lat;
-            let q = normalized_yield(u[0], u[1]);
-            if slip_speed <= V_RESTICK && q <= 1.0 {
-                *stuck = true;
-            }
-        }
-        if !u[0].is_finite() || !u[1].is_finite() {
-            *u = [0.0; 2];
-            *stuck = false;
-        }
-        [u[0] / l_long * denom, u[1] / l_lat * denom]
-    }
-
-    /// 计算轮胎力。
-    ///
-    /// * `v_sx` 纵向滑移速度（m/s，= ω·r - v_long）
-    /// * `v_sy` 侧向滑移速度（m/s，= v_lat）
-    /// * `v_x` 车轮中心的纵向速度（m/s），用于低速域的归一化
-    /// * `fz` 法向载荷（N）
-    /// * `surface_mu` 路面相对附着系数（TARMAC = 1.0）
-    pub fn force(
-        &self,
-        v_sx: f32,
-        v_sy: f32,
-        v_x: f32,
-        fz: f32,
-        surface_mu: f32,
-        nominal_fz: f32,
-    ) -> TireForce {
-        self.force_cambermed(v_sx, v_sy, v_x, fz, surface_mu, nominal_fz, 0.0)
-    }
-
-    /// 带 camber 的 [`Self::force`]。
-    ///
-    /// `camber_rad` 是轮胎相对路面的外倾角（rad，负 = 顶部内倾）。负 camber
-    /// 抬高侧向峰值附着，正 camber 压低侧向峰值附着：
-    /// `μ_lat = clamp(lat_mu_scale * gain, 0, 1.2)`，`gain` 见
-    /// [`Self::lat_mu_with_camber`]。
-    ///
-    /// 两条独立的 camber 效应分别建模，不要混：
-    /// * **camber gain**（这里）：侧倾改变压力分布 → 侧偏刚度/峰值附着上升；
-    /// * **camber thrust**（`vehicle.rs` 里另加）：侧倾直接产生的侧向力。
-    ///
-    /// 只作用于侧向：camber 对纵向附着几乎没有影响。
-    pub fn force_cambermed(
-        &self,
-        v_sx: f32,
-        v_sy: f32,
-        v_x: f32,
-        fz: f32,
-        surface_mu: f32,
-        nominal_fz: f32,
+        surface_mu_scale: f32,
         camber_rad: f32,
     ) -> TireForce {
-        if fz <= 1.0 {
+        if !fz.is_finite() || fz <= 1.0 || !surface_mu_scale.is_finite() || surface_mu_scale <= 0.0
+        {
             return TireForce::default();
         }
-        let mu = self.mu_for_load(fz, nominal_fz) * surface_mu;
+        let sx = if sx.is_finite() { sx } else { 0.0 };
+        let sy = if sy.is_finite() { sy } else { 0.0 };
+        let fz = fz;
+        let mu = self.mu_for_load(fz) * surface_mu_scale;
         let f_max = mu * fz;
-
-        // ---- 矢量剪切：合成滑移幅值决定力的量级，滑移方向决定分配 ----
-        //
-        // 归一化分母取 `√(|v_long|² + SLIP_V0²)`（见 slip_denominator）。
-        //
-        // **不要**在这里加"低速用阻尼"的分支：那是刷子模型落地时最经典的陷阱。
-        // 阻尼系数 `4·μFz/V_STICK` 在 1 kHz 下与轮子极小的转动惯量（≈2 kg·m²）
-        // 构成正反馈，闭环增益 >8，`φ` 会指数发散到上千、轮子自转飞到 6000 rad/s。
-        // 用固定的最小分母既让滑移量有界，又不引入刚度，是无条件稳定的。
-        let denom = Self::slip_denominator(v_x);
-        let sx = v_sx / denom;
-        let sy = v_sy / denom;
-
-        // 纵/侧各自的峰值和全滑移阈值。侧向峰值由 lat_mu_scale 压低，
-        // 形状也走独立的 normalized_shape_lat。
-        //
-        // camber gain：负 camber（顶部内倾）抬高侧向峰值，正 camber 压低；
-        // 两处统一走 `lat_mu_with_camber`（含 0.12 rad 倾角上限与 1.2 倍
-        // 侧向峰值上限），避免滑移力与组合裁剪使用不同椭圆。
+        if !f_max.is_finite() || f_max <= 0.0 {
+            return TireForce::default();
+        }
         let lat_mu = self.lat_mu_with_camber(camber_rad);
         let f_max_lat = f_max * lat_mu;
-        let contact_half_length = self.contact_half_length_at(fz, nominal_fz);
+        let contact_half_length = self.contact_half_length_at(fz);
         let sigma_sl_long =
             (3.0 * f_max / self.contact_area_at(contact_half_length).max(1.0)).max(1e-3);
-        let sigma_sl_lat =
-            (3.0 * f_max_lat / self.contact_area_lat_at(contact_half_length).max(1.0)).max(1e-3);
+        let sigma_sl_lat = (3.0 * f_max_lat / self.contact_area_lat_at(contact_half_length).max(1.0))
+            .max(1e-3);
+
         let phi_x = sx.abs() / sigma_sl_long;
         let phi_y = sy.abs() / sigma_sl_lat;
 
         // ---- 二维稳态刷子：局部椭圆摩擦限制逐 y 积分 ----
-        //
-        // 局部剪切向量在印迹坐标 y 上为 (k_x, k_y)/(1-y)（k_i = 2φ_i）。
-        // 每个局部点受各向异性摩擦椭圆限制，滑动区的摩擦上限再乘
-        // 各自的 Stribeck 衰减 fade_x(φ_comb)/fade_y(φ_comb)。
-        // 令 r_i(y) = k_i/(1-y)，局部椭圆利用率
-        //   s(y) = hypot(r_x/fade_x, r_y/fade_y) = K/(1-y),  K = hypot(k_x/fade_x, k_y/fade_y)
-        // 则滑动从 y = 1-K 开始；对 y 解析积分得到统一标量 S：
-        //   Fx/f_max    = (k_x · S / shape_peak)       · sign(s_x)
-        //   Fy/f_max_lat= (k_y · S / shape_peak_lat)   · sign(s_y)
-        // 这与对局部刷毛逐点做“椭圆投影 + 积分”完全等价，但不需要数值求积。
-        // 纯纵向退化为 analytic_shape，纯侧向退化为 analytic_shape_lat；
-        // 组合滑移时两轴共用同一个 K/S，合力自然落在由局部椭圆积分出的
-        // 全局椭圆内，因此不需要再做事后椭圆裁剪（唯一的事后裁剪是
-        // clip_combined_cambermed 用于叠加 camber thrust）。
         let phi_comb = phi_x.hypot(phi_y);
         let kx = 2.0 * phi_x;
         let ky = 2.0 * phi_y;
@@ -681,31 +388,20 @@ impl BrushTire {
         };
         let fx = f_max * kx * scalar * sx.signum() / self.shape_peak.max(1e-6);
         let fy = f_max_lat * ky * scalar * sy.signum() / self.shape_peak_lat.max(1e-6);
-        // `phi` 保持“归一化滑移”的诊断语义，用于拖距/滑动比例。
+
+        // camber thrust：`Fy_γ = -C_γ·γ·Fz`（正 camber 顶部向右 → 侧向力方向一致）。
+        let camber = if camber_rad.is_finite() { camber_rad } else { 0.0 };
+        let fy_cam = -self.profile.camber_thrust_coeff * camber * fz;
+        let fy_total = fy + fy_cam;
+
+        // 唯一的椭圆裁剪：把 (滑移力 + camber thrust) 限制在 (f_max, f_max_lat) 椭圆内。
+        let (fx, fy) = self.clip_ellipse(fx, fy_total, f_max, f_max_lat);
+
         let phi = phi_comb;
         let slide_ratio = ((phi - 1.0) / 1.5).clamp(0.0, 1.0);
 
-        // 气动拖距 trail(α)：只随**侧偏角 α** 衰减，纵向滑移不再压掉它
-        // （旧实现用合成 φ，满油加速时 Mz 被错误衰减）。
-        //
-        // trail(α) 是几何力臂（m）：α→0 时取 a/3（半接地长/3，
-        // brush/Fiala 经典结果），随 |α| 二次衰减到全滑移处归零；
-        // α_sat 取“峰值侧向力对应的滑移角”的 1.5 倍，
-        // 即 phi_pk·σ_sl_lat 换算到角度域（denom/v_x 把
-        // 归一化滑移换回 tan α）。
-        //
-        // 力矩写成 `Mz = -Fz·trail_eff`，其中
-        // `trail_eff = trail(α)·Fy/Fz` 是有效力臂：
-        // α→0 时 Fy→0 ⇒ trail_eff→0 ⇒ Mz→0，
-        // 与经典 `Mz = -Fy·trail` 等价但把滑移相关性显式放在 trail 上。
-        // 符号：sy>0 → fy>0 → Mz<0（同旧约定）。
-        let alpha = (v_sy / v_x.abs().max(0.5)).atan().abs();
-        let alpha_sat = (self.shape_peak_phi_lat
-            * sigma_sl_lat
-            * (denom / v_x.abs().max(0.5))
-            * 1.5)
-            .max(1e-3);
-        let s_trail = (alpha / alpha_sat).clamp(0.0, 1.0);
+        // 拖距：只随侧向归一化滑移衰减（φ_lat / (shape_peak_phi_lat·1.5)）。
+        let s_trail = (phi_y / (self.shape_peak_phi_lat.max(1e-3) * 1.5)).clamp(0.0, 1.0);
         let trail = contact_half_length / 3.0 * (1.0 - s_trail).powi(2);
         let mz = -fy * trail;
 
@@ -719,40 +415,8 @@ impl BrushTire {
         }
     }
 
-    /// **唯一的椭圆后裁剪**：把附加项（如 camber thrust）并入 (fx, fy) 后，
-    /// 把合力限制在纵/侧摩擦上限构成的椭圆内。
-    ///
-    /// 滑移力本身由 [`Self::force_cambermed`] 的归一化滑移构造保证在椭圆内；
-    /// 这里只处理“滑移力 + 附加力”的合成结果，保证 camber thrust 不会把
-    /// 轮胎推过摩擦圆。
-    pub fn clip_combined(
-        &self,
-        fx: f32,
-        fy: f32,
-        fz: f32,
-        surface_mu: f32,
-        nominal_fz: f32,
-    ) -> (f32, f32) {
-        self.clip_combined_cambermed(fx, fy, fz, surface_mu, nominal_fz, 0.0)
-    }
-
-    /// 带 camber 的 [`Self::clip_combined`]：侧向摩擦上限同样吃 camber gain，
-    /// 否则 camber thrust 叠加滑移力时会按没有增益的椭圆裁剪，把增益吃掉。
-    pub fn clip_combined_cambermed(
-        &self,
-        fx: f32,
-        fy: f32,
-        fz: f32,
-        surface_mu: f32,
-        nominal_fz: f32,
-        camber_rad: f32,
-    ) -> (f32, f32) {
-        if fz <= 1.0 {
-            return (0.0, 0.0);
-        }
-        let mu = self.mu_for_load(fz, nominal_fz) * surface_mu;
-        let f_max = mu * fz;
-        let f_max_lat = f_max * self.lat_mu_with_camber(camber_rad);
+    /// 各向异性摩擦椭圆裁剪（私有，唯一裁剪点）。
+    fn clip_ellipse(&self, fx: f32, fy: f32, f_max: f32, f_max_lat: f32) -> (f32, f32) {
         let fx_norm = fx / f_max.max(1e-9);
         let fy_norm = fy / f_max_lat.max(1e-9);
         let r = fx_norm.hypot(fy_norm);
@@ -761,6 +425,129 @@ impl BrushTire {
         } else {
             (fx, fy)
         }
+    }
+
+    /// 稳态力：由速度直接算归一化滑移（无状态）。
+    ///
+    /// `sx = (wheel_surface_speed - v_long)/|v_long|`、
+    /// `sy = -v_lat/|v_long|`；`|v_long| < 1e-9` 时取 0（仅精确零守卫）。
+    pub fn steady_force(&self, input: TireInput) -> TireForce {
+        let v = input.v_long.abs();
+        let (sx, sy) = if v < 1e-9 {
+            (0.0, 0.0)
+        } else {
+            (
+                (input.wheel_surface_speed - input.v_long) / v,
+                -input.v_lat / v,
+            )
+        };
+        self.force_from_normalized_slip(sx, sy, input.fz, input.surface_mu_scale, input.camber_rad)
+    }
+
+    /// 从已有胎面挠度状态计算当前力与 dFx/dsx（不推进状态）。
+    /// 供轮速隐式更新在线性化前取旧状态响应。
+    pub fn state_response(&self, state: &TirePatchState, input: TireInput) -> TireResponse {
+        if !input.fz.is_finite() || input.fz <= 1.0 {
+            return TireResponse::default();
+        }
+        let l_long = self.relax_length_long();
+        let l_lat = self.relax_length_lat();
+        let sx = state.u[0] / l_long;
+        let sy = state.u[1] / l_lat;
+        self.response_from_normalized_slip(sx, sy, input)
+    }
+
+    fn response_from_normalized_slip(&self, sx: f32, sy: f32, input: TireInput) -> TireResponse {
+        let force = self.force_from_normalized_slip(
+            sx,
+            sy,
+            input.fz,
+            input.surface_mu_scale,
+            input.camber_rad,
+        );
+        let h = 1e-4f32;
+        let fx_p = self
+            .force_from_normalized_slip(
+                sx + h,
+                sy,
+                input.fz,
+                input.surface_mu_scale,
+                input.camber_rad,
+            )
+            .fx;
+        let fx_m = self
+            .force_from_normalized_slip(
+                sx - h,
+                sy,
+                input.fz,
+                input.surface_mu_scale,
+                input.camber_rad,
+            )
+            .fx;
+        let mut dfx_ds = if fx_p.is_finite() && fx_m.is_finite() {
+            (fx_p - fx_m) / (2.0 * h)
+        } else {
+            0.0
+        };
+        if !dfx_ds.is_finite() || dfx_ds <= 0.0 {
+            let f_max = self.mu_for_load(input.fz) * input.surface_mu_scale * input.fz;
+            dfx_ds = (f_max * self.profile.brush_stiffness_long.max(0.0)).max(0.0);
+        }
+        TireResponse { force, dfx_ds }
+    }
+
+    /// 统一低速 `step_patch`：一阶松弛更新胎面挠度并返回力与 dFx/dsx。
+    ///
+    /// 不除以速度分母、无 stick/slide 模式机：
+    /// `u = (u + dt·v_slip)/(1 + dt·|v_long|/L)`，深滑移时按 `PHI_CAP` 径向限幅。
+    pub fn step_patch(
+        &self,
+        state: &mut TirePatchState,
+        input: TireInput,
+        dt: f32,
+    ) -> TireResponse {
+        let l_long = self.relax_length_long();
+        let l_lat = self.relax_length_lat();
+        let valid = input.fz.is_finite()
+            && input.fz > 1.0
+            && dt.is_finite()
+            && dt > 0.0
+            && input.v_long.is_finite()
+            && input.v_lat.is_finite()
+            && input.wheel_surface_speed.is_finite();
+        if !valid {
+            state.u = [0.0; 2];
+            return TireResponse::default();
+        }
+        let v_sx = input.wheel_surface_speed - input.v_long;
+        let v_sy = -input.v_lat;
+        let k_long = input.v_long.abs() / l_long;
+        let k_lat = input.v_long.abs() / l_lat;
+        let mut u0 = (state.u[0] + dt * v_sx) / (1.0 + dt * k_long);
+        let mut u1 = (state.u[1] + dt * v_sy) / (1.0 + dt * k_lat);
+        if !u0.is_finite() || !u1.is_finite() {
+            u0 = 0.0;
+            u1 = 0.0;
+        }
+
+        // 深滑移径向限幅：把归一化滑移大小 φ 限制在 PHI_CAP 内，保持方向不变。
+        let (sigma_long, sigma_lat, _) =
+            self.slip_scales(input.fz, input.surface_mu_scale, input.camber_rad);
+        let sx_raw = u0 / l_long;
+        let sy_raw = u1 / l_lat;
+        let phi_x = sx_raw.abs() / sigma_long;
+        let phi_y = sy_raw.abs() / sigma_lat;
+        let phi = phi_x.hypot(phi_y);
+        if phi > PHI_CAP && phi > 0.0 {
+            let scale = PHI_CAP / phi;
+            u0 *= scale;
+            u1 *= scale;
+        }
+        state.u = [u0, u1];
+
+        let sx = u0 / l_long;
+        let sy = u1 / l_lat;
+        self.response_from_normalized_slip(sx, sy, input)
     }
 
     /// 轮胎坐标系 → 世界坐标。`fwd`/`right` 必须已归一化。
@@ -774,24 +561,43 @@ mod tests {
     use super::*;
     use crate::tire_profile::{TireClass, build_profile};
 
+    const FZ: f32 = 3500.0;
+
     fn tire(class_id: &str) -> BrushTire {
-        BrushTire::new(build_profile(class_id, None), 3500.0)
+        BrushTire::new(build_profile(class_id, None), FZ)
+    }
+
+    fn input(v_long: f32, v_lat: f32, wheel_surface_speed: f32, fz: f32) -> TireInput {
+        TireInput {
+            v_long,
+            v_lat,
+            wheel_surface_speed,
+            fz,
+            surface_mu_scale: 1.0,
+            camber_rad: 0.0,
+        }
+    }
+
+    fn steady_at_phi(t: &BrushTire, sx: f32, sy: f32, fz: f32) -> TireForce {
+        t.force_from_normalized_slip(sx, sy, fz, 1.0, 0.0)
     }
 
     #[test]
     fn zero_slip_zero_force() {
         let t = tire("45gt");
-        let f = t.force(0.0, 0.0, 30.0, 4000.0, 1.0, 3500.0);
+        let f = t.steady_force(input(30.0, 0.0, 30.0, 4000.0));
         assert!(f.fx.abs() < 1e-3 && f.fy.abs() < 1e-3, "{f:?}");
+        let g = t.force_from_normalized_slip(0.0, 0.0, 4000.0, 1.0, 0.0);
+        assert!(g.fx.abs() < 1e-3 && g.fy.abs() < 1e-3, "{g:?}");
     }
 
     #[test]
     fn force_saturates_at_mu_fz() {
         let t = tire("45gt");
-        // 极大滑移 → 力应饱和在 μ·Fz 附近（考虑载荷敏感）
-        let mu = t.mu_for_load(4000.0, 3500.0);
-        let f = t.force(200.0, 0.0, 30.0, 4000.0, 1.0, 3500.0);
-        let expected = mu * 4000.0;
+        let fz = 4000.0;
+        let mu = t.mu_for_load(fz);
+        let f = t.force_from_normalized_slip(50.0, 0.0, fz, 1.0, 0.0);
+        let expected = mu * fz;
         assert!(
             f.fx <= expected * 1.01 && f.fx > expected * 0.6,
             "fx={} expected≈{}",
@@ -803,67 +609,64 @@ mod tests {
     #[test]
     fn lateral_reverses_with_slip_sign() {
         let t = tire("45gt");
-        let a = t.force(0.0, 2.0, 30.0, 4000.0, 1.0, 3500.0);
-        let b = t.force(0.0, -2.0, 30.0, 4000.0, 1.0, 3500.0);
+        let a = steady_at_phi(&t, 0.0, 0.05, 4000.0);
+        let b = steady_at_phi(&t, 0.0, -0.05, 4000.0);
         assert!(a.fy * b.fy < 0.0, "侧向力应随滑移方向反号");
         assert!((a.fy + b.fy).abs() < 1.0);
     }
 
-    /// 组合滑移：纵向与侧向同时饱和时，合力不应超过摩擦圆。
-    /// 这是刷子模型相对"纵向 MF + 横向 MF 各算各的"的核心优势。
     #[test]
     fn combined_slip_respects_friction_circle() {
         let t = tire("45gt");
-        let f = t.force(60.0, 3.0, 30.0, 4000.0, 1.0, 3500.0);
-        let mu = t.mu_for_load(4000.0, 3500.0);
+        let fz = 4000.0;
+        let f = steady_at_phi(&t, 6.0, 0.5, fz);
+        let mu = t.mu_for_load(fz);
         let mag = (f.fx * f.fx + f.fy * f.fy).sqrt();
         assert!(
-            mag <= mu * 4000.0 * 1.01,
+            mag <= mu * fz * 1.01,
             "合力 {mag} 超出摩擦圆 {}",
-            mu * 4000.0
+            mu * fz
         );
     }
 
-    /// 载荷敏感：载荷翻倍，μ 应下降（不是线性翻倍）。
     #[test]
     fn load_sensitivity_reduces_mu() {
         let t = tire("45gt");
-        let mu1 = t.mu_for_load(3500.0, 3500.0);
-        let mu2 = t.mu_for_load(7000.0, 3500.0);
+        let mu1 = t.mu_for_load(3500.0);
+        let mu2 = t.mu_for_load(7000.0);
         assert!(mu2 < mu1, "载荷翻倍后 μ 应下降: {mu1} → {mu2}");
         assert!(mu2 > mu1 * 0.8, "下降不应过头: {mu2}");
     }
 
-    /// 低速域不能发散：v→0 时力必须有限且被摩擦圆限制。
     #[test]
     fn low_speed_is_finite() {
         let t = tire("45gt");
         for v in [0.0f32, 0.01, 0.05, 0.2, 0.5, 1.0, 2.0, 2.1] {
-            let f = t.force(0.5, 0.3, v, 4000.0, 1.0, 3500.0);
-            assert!(f.fx.is_finite() && f.fy.is_finite(), "v={v} 产生 NaN");
-            let mu = t.mu_for_load(4000.0, 3500.0);
-            let mag = (f.fx * f.fx + f.fy * f.fy).sqrt();
+            let mut st = TirePatchState { u: [0.0, 0.0] };
+            let r = t.step_patch(&mut st, input(v, 0.3, v + 0.5, 4000.0), 0.001);
+            assert!(r.force.fx.is_finite() && r.force.fy.is_finite(), "v={v} NaN");
+            assert!(r.dfx_ds.is_finite(), "v={v} dfx_ds NaN");
+            let mu = t.mu_for_load(4000.0);
+            let mag = r.force.fx.hypot(r.force.fy);
             assert!(mag <= mu * 4000.0 * 1.05, "v={v} 超出摩擦圆: {mag}");
         }
     }
 
-    /// 光头胎应比街胎更"咬"：同样滑移下给出更大的力。
     #[test]
     fn slick_has_more_grip_than_street() {
-        let slick = BrushTire::new(build_profile("90gp", None), 3500.0);
-        let street = BrushTire::new(build_profile("msv0", None), 3500.0);
+        let slick = BrushTire::new(build_profile("90gp", None), FZ);
+        let street = BrushTire::new(build_profile("msv0", None), FZ);
         assert_eq!(slick.profile.class, TireClass::Slick);
-        let fs = slick.force(3.0, 0.0, 30.0, 4000.0, 1.0, 3500.0);
-        let ft = street.force(3.0, 0.0, 30.0, 4000.0, 1.0, 3500.0);
+        let fs = steady_at_phi(&slick, 0.3, 0.0, 4000.0);
+        let ft = steady_at_phi(&street, 0.3, 0.0, 4000.0);
         assert!(fs.fx > ft.fx, "光头胎力应更大: {} vs {}", fs.fx, ft.fx);
     }
 
-    /// 路面系数必须线性缩短轮胎力。
     #[test]
     fn surface_scales_force() {
         let t = tire("45gt");
-        let dry = t.force(20.0, 0.0, 30.0, 4000.0, 1.0, 3500.0);
-        let wet = t.force(20.0, 0.0, 30.0, 4000.0, 0.55, 3500.0);
+        let dry = t.force_from_normalized_slip(1.0, 0.0, 4000.0, 1.0, 0.0);
+        let wet = t.force_from_normalized_slip(1.0, 0.0, 4000.0, 0.55, 0.0);
         assert!(wet.fx < dry.fx);
         assert!(
             (wet.fx / dry.fx - 0.55).abs() < 0.15,
@@ -875,44 +678,37 @@ mod tests {
     #[test]
     fn zero_load_gives_zero_force() {
         let t = tire("45gt");
-        let f = t.force(10.0, 5.0, 30.0, 0.0, 1.0, 3500.0);
+        let f = steady_at_phi(&t, 0.5, 0.2, 0.0);
         assert_eq!(f.fx, 0.0);
         assert_eq!(f.fy, 0.0);
     }
 
     // ---- 二维刷子的纯滑移极限与组合滑移椭圆 ----
 
-    fn sigma_long(t: &BrushTire, fz: f32, nominal: f32) -> f32 {
-        let fmax = t.mu_for_load(fz, nominal) * fz;
-        let a = t.contact_half_length_at(fz, nominal);
-        (3.0 * fmax / t.contact_area_at(a).max(1.0)).max(1e-3)
+    fn sigma_long(t: &BrushTire, fz: f32) -> f32 {
+        t.slip_scales(fz, 1.0, 0.0).0
     }
 
-    fn sigma_lat(t: &BrushTire, fz: f32, nominal: f32) -> f32 {
-        let fmax = t.mu_for_load(fz, nominal) * fz * t.profile.lat_mu_scale;
-        let a = t.contact_half_length_at(fz, nominal);
-        (3.0 * fmax / t.contact_area_lat_at(a).max(1.0)).max(1e-3)
+    fn sigma_lat(t: &BrushTire, fz: f32) -> f32 {
+        t.slip_scales(fz, 1.0, 0.0).1
     }
 
     #[test]
     fn two_d_brush_pure_limits_match_normalized_shapes() {
         for id in ["90gp", "msv0", "doff"] {
-            let t = BrushTire::new(build_profile(id, None), 3500.0);
-            let (fz, nominal) = (3500.0, 3500.0);
-            let mu = t.mu_for_load(fz, nominal) * fz;
-            let mu_lat = mu * t.profile.lat_mu_scale;
-            let denom = BrushTire::slip_denominator(30.0);
+            let t = BrushTire::new(build_profile(id, None), FZ);
+            let fz = 3500.0;
+            let fmax = t.mu_for_load(fz) * fz;
+            let fmax_lat = fmax * t.profile.lat_mu_scale;
             for phi in [0.2f32, 0.5, 0.75, 1.0, 1.5, 2.0] {
-                let vsx = phi * sigma_long(&t, fz, nominal) * denom;
-                let fx = t.force(vsx, 0.0, 30.0, fz, 1.0, nominal).fx;
-                let want_x = mu * t.normalized_shape(phi);
+                let fx = steady_at_phi(&t, phi * sigma_long(&t, fz), 0.0, fz).fx;
+                let want_x = fmax * t.normalized_shape(phi);
                 assert!(
                     (fx - want_x).abs() < want_x.max(1.0) * 1e-3,
                     "{id} phi={phi}: fx {fx} vs {want_x}"
                 );
-                let vsy = phi * sigma_lat(&t, fz, nominal) * denom;
-                let fy = t.force(0.0, vsy, 30.0, fz, 1.0, nominal).fy;
-                let want_y = mu_lat * t.normalized_shape_lat(phi);
+                let fy = steady_at_phi(&t, 0.0, phi * sigma_lat(&t, fz), fz).fy;
+                let want_y = fmax_lat * t.normalized_shape_lat(phi);
                 assert!(
                     (fy - want_y).abs() < want_y.max(1.0) * 1e-3,
                     "{id} phi={phi}: fy {fy} vs {want_y}"
@@ -924,31 +720,27 @@ mod tests {
     #[test]
     fn two_d_brush_combined_force_inside_anisotropic_ellipse_and_reduces_axis() {
         for id in ["90gp", "bgtx", "msv0", "bamo", "doff"] {
-            let t = BrushTire::new(build_profile(id, None), 3500.0);
-            let (fz, nominal) = (4200.0, 3500.0);
-            let mu = t.mu_for_load(fz, nominal) * fz;
-            let mu_lat = mu * t.profile.lat_mu_scale;
-            let denom = BrushTire::slip_denominator(30.0);
-            let sx_u = sigma_long(&t, fz, nominal);
-            let sy_u = sigma_lat(&t, fz, nominal);
+            let t = BrushTire::new(build_profile(id, None), FZ);
+            let fz = 4200.0;
+            let fmax = t.mu_for_load(fz) * fz;
+            let fmax_lat = fmax * t.profile.lat_mu_scale;
+            let sx_u = sigma_long(&t, fz);
+            let sy_u = sigma_lat(&t, fz);
             for phi_x in [0.0f32, 0.1, 0.4, 0.8, 1.2, 2.0, 4.0] {
                 for phi_y in [0.0f32, 0.1, 0.4, 0.8, 1.2, 2.0, 4.0] {
                     if phi_x == 0.0 && phi_y == 0.0 {
                         continue;
                     }
-                    let vsx = phi_x * sx_u * denom;
-                    let vsy = phi_y * sy_u * denom;
-                    let f = t.force(vsx, vsy, 30.0, fz, 1.0, nominal);
-                    let nx = f.fx.abs() / mu.max(1e-6);
-                    let ny = f.fy.abs() / mu_lat.max(1e-6);
+                    let f = steady_at_phi(&t, phi_x * sx_u, phi_y * sy_u, fz);
+                    let nx = f.fx.abs() / fmax.max(1e-6);
+                    let ny = f.fy.abs() / fmax_lat.max(1e-6);
                     let r = nx.hypot(ny);
                     assert!(
                         r <= 1.001,
                         "{id} φ=({phi_x},{phi_y}): normalized force {r} outside ellipse"
                     );
-                    // 固定纵向滑移时，加入侧向滑移必然把纵向力吃掉
                     if phi_x > 0.0 && phi_y > 0.0 {
-                        let pure = t.force(vsx, 0.0, 30.0, fz, 1.0, nominal);
+                        let pure = steady_at_phi(&t, phi_x * sx_u, 0.0, fz);
                         assert!(
                             f.fx.abs() < pure.fx.abs(),
                             "{id} φ=({phi_x},{phi_y}): 组合滑移未降低纵向力 {} vs {}",
@@ -964,145 +756,66 @@ mod tests {
     #[test]
     fn two_d_brush_diagonal_force_preserves_sign_and_mirror() {
         let t = tire("45gt");
-        let fz = 3500.0;
-        let denom = BrushTire::slip_denominator(30.0);
-        let vsx = 1.0 * sigma_long(&t, fz, fz) * denom;
-        let vsy = 0.8 * sigma_lat(&t, fz, fz) * denom;
-        let a = t.force(vsx, vsy, 30.0, fz, 1.0, fz);
-        let b = t.force(vsx, -vsy, 30.0, fz, 1.0, fz);
+        let fz = FZ;
+        let sx = sigma_long(&t, fz);
+        let sy = sigma_lat(&t, fz) * 0.8;
+        let a = steady_at_phi(&t, sx, sy, fz);
+        let b = steady_at_phi(&t, sx, -sy, fz);
         assert!(a.fx > 0.0 && a.fy > 0.0, "{a:?}");
         assert!((a.fx - b.fx).abs() < 1e-3, "纵向分量不应随侧向符号变化");
         assert!((a.fy + b.fy).abs() < 1e-3, "侧向分量应镜像反号");
     }
 
-    // ---- 低速弹塑性 Dahl ----
-
-    const EP_FZ: f32 = 3500.0;
-    const EP_NOMINAL: f32 = 3500.0;
-    const EP_L_LONG: f32 = 0.12;
-    const EP_L_LAT: f32 = 0.18;
-    const EP_DENOM: f32 = SLIP_V0;
-    const EP_DT: f32 = 0.001;
-
-    fn ep_update(
-        t: &BrushTire,
-        u: &mut [f32; 2],
-        stuck: &mut bool,
-        v_slip: [f32; 2],
-        v_long: f32,
-        fz: f32,
-        denom: f32,
-    ) -> [f32; 2] {
-        BrushTire::update_deflection(
-            u,
-            stuck,
-            v_slip,
-            v_long,
-            fz,
-            EP_DT,
-            denom,
-            EP_L_LONG,
-            EP_L_LAT,
-            t,
-            EP_NOMINAL,
-            1.0,
-        )
-    }
-
-    #[test]
-    fn breakaway_deflection_matches_peak_force() {
-        let t = tire("45gt");
-        let y = t.breakaway_deflection(EP_FZ, 1.0, EP_NOMINAL, EP_L_LONG, EP_L_LAT);
-        assert!(y > 1e-4 && y < 0.1, "u_yield={y}");
-        let f = t.force(y / EP_L_LONG * EP_DENOM, 0.0, 0.0, EP_FZ, 1.0, EP_NOMINAL);
-        let f_max = t.mu_for_load(EP_FZ, EP_NOMINAL) * EP_FZ;
-        let mag = f.fx.hypot(f.fy);
-        assert!(
-            (mag / f_max - 1.0).abs() < 0.01,
-            "u_yield 处合力 {mag:.1} vs f_max {f_max:.1}"
-        );
-    }
-
-    #[test]
-    fn lateral_yield_matches_lateral_peak_force() {
-        let t = tire("45gt");
-        let [y_long, y_lat] = t.breakaway_deflections(EP_FZ, 1.0, EP_NOMINAL, EP_L_LONG, EP_L_LAT);
-        assert!(
-            y_long > 0.0 && y_lat > y_long,
-            "y_long={y_long} y_lat={y_lat}"
-        );
-        let f = t.force(0.0, y_lat / EP_L_LAT * EP_DENOM, 0.0, EP_FZ, 1.0, EP_NOMINAL);
-        let f_max_lat = t.mu_for_load(EP_FZ, EP_NOMINAL) * EP_FZ * t.profile.lat_mu_scale;
-        assert!(
-            (f.fy / f_max_lat - 1.0).abs() < 0.01,
-            "侧向屈服处 Fy={:.1}，应≈{f_max_lat:.1}",
-            f.fy
-        );
-        let peak = t.normalized_shape_lat(t.shape_peak_phi_lat);
-        assert!((peak - 1.0).abs() < 1e-3, "侧向归一化峰值={peak}");
-    }
-
     #[test]
     fn deep_longitudinal_slip_reduces_lateral_force() {
         let t = tire("45gt");
-        let v_lat = 1.5;
-        let pure = t.force(0.0, v_lat, 30.0, 4000.0, 1.0, 3500.0);
-        let deep = t.force(6.0, v_lat, 30.0, 4000.0, 1.0, 3500.0);
+        let fz = 4000.0;
+        let pure = steady_at_phi(&t, 0.0, 0.05, fz);
+        let deep = steady_at_phi(&t, 6.0, 0.05, fz);
         assert!(
             deep.fy.abs() < pure.fy.abs() * 0.6,
             "深纵滑下侧向力应明显下降: pure {:.1} vs deep {:.1}",
             pure.fy.abs(),
             deep.fy.abs()
         );
-        let f_max = t.mu_for_load(4000.0, 3500.0) * 4000.0;
+        let fmax = t.mu_for_load(fz) * fz;
         let mag = deep.fx.hypot(deep.fy);
         assert!(
-            mag < f_max * 0.95,
-            "深组合滑移合力 {mag:.1} 太接近满椭圆 {f_max:.1}"
+            mag < fmax * 0.95,
+            "深组合滑移合力 {mag:.1} 太接近满椭圆 {fmax:.1}"
         );
     }
 
     #[test]
     fn lateral_peak_slip_is_later_than_longitudinal() {
         let t = tire("45gt");
-        let f_max = t.mu_for_load(4000.0, 3500.0) * 4000.0;
+        let fz = 4000.0;
+        let fmax = t.mu_for_load(fz) * fz;
         let (mut peak_x, mut force_x) = (0.0f32, 0.0f32);
         let (mut peak_y, mut force_y) = (0.0f32, 0.0f32);
         for i in 0..=600 {
             let s = i as f32 * 0.02;
-            let fx = t.force(s, 0.0, 30.0, 4000.0, 1.0, 3500.0).fx;
+            let fx = t.force_from_normalized_slip(s, 0.0, fz, 1.0, 0.0).fx;
             if fx > force_x {
                 force_x = fx;
                 peak_x = s;
             }
-            let fy = t.force(0.0, s, 30.0, 4000.0, 1.0, 3500.0).fy;
+            let fy = t.force_from_normalized_slip(0.0, s, fz, 1.0, 0.0).fy;
             if fy > force_y {
                 force_y = fy;
                 peak_y = s;
             }
         }
-        // 峰值滑移位置由两个比值决定：
-        //   σ_sl,lat / σ_sl,long = lat_mu_scale · Cx / Cy
-        //   （σ_sl = 3·μ·Fz / contact_area，而 contact_area ∝ c_p ∝ C）
-        // 再乘各自形状峰值的 φ 位置（侧向 decay 更晚，峰值 φ 更大）。
-        // 各向异性 μ 压低 σ_sl,lat，Cy<Cx 抬高它，两者部分抵消：
-        // 街胎 lat_mu_scale=0.90、Cx/Cy=9/8 时净比值 ≈1.01，即侧向峰值
-        // 滑移与纵向基本重合，这与实测（峰值滑移率 ~0.08-0.10、
-        // 峰值侧偏角 ~0.08-0.12 rad）一致。
         let expected_ratio = (t.shape_peak_phi_lat / t.shape_peak_phi)
             * t.profile.lat_mu_scale
             * (t.profile.brush_stiffness_long / t.profile.brush_stiffness_lat);
         assert!(
             (peak_y / peak_x - expected_ratio).abs() < 0.05 * expected_ratio,
-            "侧向峰值滑移 {peak_y:.4} / 纵向 {peak_x:.4} = {:.3}，\
-             应≈{expected_ratio:.3}（lat_mu·Cx/Cy 与形状峰值）",
+            "侧向峰值滑移 {peak_y:.4} / 纵向 {peak_x:.4} = {:.3}，应≈{expected_ratio:.3}",
             peak_y / peak_x
         );
-        assert!(
-            (force_x / f_max - 1.0).abs() < 0.02,
-            "纵向峰值 {force_x:.1}"
-        );
-        let expected_y = f_max * t.profile.lat_mu_scale;
+        assert!((force_x / fmax - 1.0).abs() < 0.02, "纵向峰值 {force_x:.1}");
+        let expected_y = fmax * t.profile.lat_mu_scale;
         assert!(
             (force_y / expected_y - 1.0).abs() < 0.02,
             "侧向峰值 {force_y:.1}，应≈{expected_y:.1}"
@@ -1116,11 +829,7 @@ mod tests {
     #[test]
     fn anisotropic_combined_slip_direction_matches_stiffness_ratio() {
         let t = tire("45gt");
-        // 小组合滑移、等物理滑移：局部剪力 q ∝ (Cx·sx, Cy·sy)，
-        // 所以 Fy/Fx 应趋近 Cy/Cx，而不是 (Cy/Cx)²。
-        let f = t.force(0.02, 0.02, 30.0, 4000.0, 1.0, 3500.0);
-        // lat_mu_scale 同时压低 Fy_max 和 sigma_sl_lat，在小滑移处抵消；
-        // 初始侧偏刚度仍由 Cy/Cx 决定。
+        let f = t.force_from_normalized_slip(0.02, 0.02, 4000.0, 1.0, 0.0);
         let expected = t.profile.brush_stiffness_lat / t.profile.brush_stiffness_long;
         assert!(f.fx > 0.0 && f.fy > 0.0, "组合力方向异常: {f:?}");
         assert!(
@@ -1135,8 +844,8 @@ mod tests {
         let mut p = build_profile("45gt", None);
         p.brush_stiffness_lat = p.brush_stiffness_long;
         p.lat_mu_scale = 1.0;
-        let t = BrushTire::new(p, 3500.0);
-        let f = t.force(0.03, 0.02, 30.0, 4000.0, 1.0, 3500.0);
+        let t = BrushTire::new(p, FZ);
+        let f = t.force_from_normalized_slip(0.03, 0.02, 4000.0, 1.0, 0.0);
         let expected = 0.02 / 0.03;
         assert!(
             (f.fy / f.fx - expected).abs() < expected * 0.01,
@@ -1150,10 +859,10 @@ mod tests {
         let base = tire("45gt");
         let mut p = build_profile("45gt", None);
         p.brush_stiffness_lat *= 2.0;
-        let changed = BrushTire::new(p, 3500.0);
+        let changed = BrushTire::new(p, FZ);
 
-        let long = base.force(1.0, 0.0, 30.0, 4000.0, 1.0, 3500.0);
-        let b = changed.force(1.0, 0.0, 30.0, 4000.0, 1.0, 3500.0);
+        let long = base.force_from_normalized_slip(0.1, 0.0, 4000.0, 1.0, 0.0);
+        let b = changed.force_from_normalized_slip(0.1, 0.0, 4000.0, 1.0, 0.0);
         assert!(
             (long.fx - b.fx).abs() < long.fx.abs().max(1.0) * 1e-5,
             "纯纵向力不应受 Cy 影响: {} vs {}",
@@ -1161,8 +870,8 @@ mod tests {
             b.fx
         );
 
-        let a = base.force(0.0, 1.0, 30.0, 4000.0, 1.0, 3500.0);
-        let b = changed.force(0.0, 1.0, 30.0, 4000.0, 1.0, 3500.0);
+        let a = base.force_from_normalized_slip(0.0, 0.1, 4000.0, 1.0, 0.0);
+        let b = changed.force_from_normalized_slip(0.0, 0.1, 4000.0, 1.0, 0.0);
         assert!(
             (a.fy - b.fy).abs() > a.fy.abs() * 0.01,
             "纯侧向力应随 Cy 改变: {} vs {}",
@@ -1170,11 +879,10 @@ mod tests {
             b.fy
         );
 
-        // 只改侧向峰值比例时，纯纵向力必须逐值不变。
         let mut p = build_profile("45gt", None);
         p.lat_mu_scale = 0.5;
-        let changed = BrushTire::new(p, 3500.0);
-        let c = changed.force(1.0, 0.0, 30.0, 4000.0, 1.0, 3500.0);
+        let changed = BrushTire::new(p, FZ);
+        let c = changed.force_from_normalized_slip(0.1, 0.0, 4000.0, 1.0, 0.0);
         assert!(
             (long.fx - c.fx).abs() < long.fx.abs().max(1.0) * 1e-5,
             "纯纵向力不应受 lat_mu_scale 影响: {} vs {}",
@@ -1183,182 +891,241 @@ mod tests {
         );
     }
 
-    #[test]
-    fn stick_holds_without_drift_at_rest() {
-        let t = tire("45gt");
-        let mut u = [0.001, -0.0005];
-        let mut stuck = true;
-        for _ in 0..1000 {
-            ep_update(&t, &mut u, &mut stuck, [0.0, 0.0], 0.0, EP_FZ, EP_DENOM);
-            assert!(stuck, "静止时不应退出 stick");
-        }
-        assert!((u[0] - 0.001).abs() < 1e-9, "u0 漂移: {u:?}");
-        assert!((u[1] + 0.0005).abs() < 1e-9, "u1 漂移: {u:?}");
-    }
+    // ---- 统一低速 step_patch ----
 
     #[test]
-    fn stick_is_elastic_before_breakaway() {
+    fn step_patch_steady_rolling_speed_independence() {
         let t = tire("45gt");
-        let mut u = [0.0; 2];
-        let mut stuck = true;
-        for _ in 0..10 {
-            ep_update(&t, &mut u, &mut stuck, [0.005, 0.0], 0.0, EP_FZ, EP_DENOM);
-        }
-        assert!(stuck, "小位移不应破断");
-        assert!(
-            (u[0] - 0.005 * 10.0 * EP_DT).abs() < 1e-9,
-            "弹性预滑动 u={}",
-            u[0]
-        );
-    }
-
-    #[test]
-    fn stick_integrates_both_axes() {
-        let t = tire("45gt");
-        let mut u = [0.0; 2];
-        let mut stuck = true;
-        for _ in 0..10 {
-            ep_update(&t, &mut u, &mut stuck, [0.003, 0.004], 0.0, EP_FZ, EP_DENOM);
-        }
-        assert!(stuck, "二维小位移不应破断");
-        assert!((u[0] - 3.0e-5).abs() < 1e-9, "u0={}", u[0]);
-        assert!((u[1] - 4.0e-5).abs() < 1e-9, "u1={}", u[1]);
-    }
-
-    #[test]
-    fn constant_slip_breaks_away_and_does_not_chatter() {
-        let t = tire("45gt");
-        let y = t.breakaway_deflection(EP_FZ, 1.0, EP_NOMINAL, EP_L_LONG, EP_L_LAT);
-        let mut u = [0.0; 2];
-        let mut stuck = true;
-        let mut broke_at = None;
-        for i in 0..6000 {
-            ep_update(&t, &mut u, &mut stuck, [0.005, 0.0], 0.0, EP_FZ, EP_DENOM);
-            if !stuck {
-                broke_at = Some(i);
-                break;
+        let fz = 4000.0;
+        let sx = 0.05f32;
+        for v_long in [0.5f32, 30.0] {
+            let speed = v_long * (1.0 + sx);
+            let inp = input(v_long, 0.0, speed, fz);
+            let steady = t.steady_force(inp);
+            let mut st = TirePatchState { u: [0.0, 0.0] };
+            let tau = t.relax_length_long() / v_long.abs();
+            let dt = (tau / 200.0).min(0.001);
+            let steps = (tau / dt * 6.0).ceil() as usize;
+            let mut last = TireResponse::default();
+            for _ in 0..steps {
+                last = t.step_patch(&mut st, inp, dt);
             }
-        }
-        let broke_at = broke_at.expect("恒滑移 5 mm/s 应在屈服后破断");
-        assert!(broke_at > 10, "破断过早: {broke_at}");
-        assert!(u[0].hypot(u[1]) <= y * 1.01, "破断后越出屈服面: {u:?}");
-        // 5 mm/s > V_RESTICK：破断后应保持塑性滑动，不能每步重新 stick。
-        for _ in 0..2000 {
-            ep_update(&t, &mut u, &mut stuck, [0.005, 0.0], 0.0, EP_FZ, EP_DENOM);
-            assert!(!stuck, "恒滑移下发生了 stick/slip 抖动");
-            assert!(u[0].hypot(u[1]) <= y * 1.01, "塑性流动越出屈服面: {u:?}");
-        }
-        // 破断后走稳定 Dahl；低速小滑移下力会低于峰值，这是显式 1 kHz
-        // 的已知取舍（真正的近峰值塑性平台需要半隐式/约束求解）。
-        assert!(u[0].is_finite() && u[1].is_finite());
-    }
-
-    #[test]
-    fn rolling_low_speed_uses_dahl_not_plateau() {
-        let t = tire("45gt");
-        let mut u = [0.0; 2];
-        let mut stuck = false;
-        let v_long = 0.1;
-        let v_slip = 0.005;
-        for _ in 0..2000 {
-            ep_update(
-                &t,
-                &mut u,
-                &mut stuck,
-                [v_slip, 0.0],
-                v_long,
-                EP_FZ,
-                EP_DENOM,
+            assert!(
+                (last.force.fx - steady.fx).abs() < steady.fx.abs() * 0.05 + 1.0,
+                "v={v_long}: stepped fx {} vs steady {}",
+                last.force.fx,
+                steady.fx
+            );
+            assert!(
+                (last.force.fy - steady.fy).abs() < 1.0,
+                "v={v_long}: fy {} vs {}",
+                last.force.fy,
+                steady.fy
             );
         }
-        let expected = v_slip * EP_L_LONG / EP_DENOM;
-        assert!(!stuck, "滚动工况不应进入 stick");
-        assert!(
-            (u[0] / expected - 1.0).abs() < 0.01,
-            "滚动稳态 u={} expected={expected}",
-            u[0]
-        );
     }
 
     #[test]
-    fn sub_mm_slip_stays_stable() {
+    fn step_patch_relaxation_time_constant() {
         let t = tire("45gt");
-        let y = t.breakaway_deflection(EP_FZ, 1.0, EP_NOMINAL, EP_L_LONG, EP_L_LAT);
-        let mut u = [y, 0.0];
-        let mut stuck = true;
-        for _ in 0..100 {
-            ep_update(&t, &mut u, &mut stuck, [0.0005, 0.0], 0.0, EP_FZ, EP_DENOM);
-            let f = t.force(u[0] / EP_L_LONG * EP_DENOM, 0.0, 0.0, EP_FZ, 1.0, EP_NOMINAL);
-            assert!(f.fx.is_finite(), "0.5 mm/s 力出现 NaN");
-            assert!(u[0].abs() <= y * 1.01, "0.5 mm/s 越出屈服面: {u:?}");
-        }
-    }
-
-    #[test]
-    fn sub_mm_creep_is_bounded_not_drift() {
-        let t = tire("45gt");
-        let mut u = [0.0; 2];
-        let mut stuck = true;
-        for _ in 0..1000 {
-            ep_update(&t, &mut u, &mut stuck, [0.0002, 0.0], 0.0, EP_FZ, EP_DENOM);
-        }
-        assert!(stuck, "0.2 mm/s 应保持 stick");
-        assert!(
-            (u[0] - 0.0002).abs() < 1e-8,
-            "0.2 mm/s 蠕滑 1 s 后 u={}，应约为 0.2 mm（不是无界漂移）",
-            u[0]
-        );
-    }
-
-    #[test]
-    fn breakaway_deflection_bounded_for_offroad_and_heavy_load() {
-        for id in ["45gt", "stru"] {
-            let t = tire(id);
-            for fz in [1500.0, 3500.0, 8000.0] {
-                let y = t.breakaway_deflection(fz, 1.0, EP_NOMINAL, EP_L_LONG, EP_L_LAT);
-                assert!(
-                    y.is_finite() && y > 0.0 && y < 0.5,
-                    "{id} fz={fz}: u_yield={y}"
-                );
+        let fz = 4000.0;
+        let l_long = t.relax_length_long();
+        let sx = 0.05f32;
+        let mut fracs = vec![];
+        for v_long in [0.1f32, 0.5, 1.0, 30.0] {
+            let inp = input(v_long, 0.0, v_long * (1.0 + sx), fz);
+            let tau = l_long / v_long.abs();
+            let dt = (tau / 500.0).min(0.001);
+            let steps = (tau / dt).round().max(1.0) as usize;
+            let mut st = TirePatchState { u: [0.0, 0.0] };
+            for _ in 0..steps {
+                t.step_patch(&mut st, inp, dt);
             }
+            let u_ss = sx * l_long;
+            let frac = st.u[0] / u_ss;
+            assert!(
+                (frac - (1.0 - (-1.0f32).exp())).abs() < 0.05,
+                "v={v_long}: after τ, u/u_ss={frac} expected≈{}",
+                1.0 - (-1.0f32).exp()
+            );
+            fracs.push((v_long, frac));
+        }
+        // Larger speed => faster relaxation => at the same *time* fraction smaller.
+        // At each speed we stopped at its own τ so fractions should all match.
+        let f0 = fracs[0].1;
+        for (v, f) in &fracs {
+            assert!((f - f0).abs() < 0.03, "v={v}: frac {f} vs {f0}");
         }
     }
 
     #[test]
-    fn load_drop_clamps_to_new_yield_surface() {
+    fn step_patch_continuous_across_zero_v_long() {
         let t = tire("45gt");
-        let y_hi = t.breakaway_deflection(6000.0, 1.0, EP_NOMINAL, EP_L_LONG, EP_L_LAT);
-        let y_lo = t.breakaway_deflection(1500.0, 1.0, EP_NOMINAL, EP_L_LONG, EP_L_LAT);
-        assert!(y_lo < y_hi, "低载屈服变形应更小: {y_lo} vs {y_hi}");
-        let mut u = [y_hi * 0.9, 0.0];
-        let mut stuck = true;
-        ep_update(&t, &mut u, &mut stuck, [0.0, 0.0], 0.0, 1500.0, EP_DENOM);
-        assert!(u[0] <= y_lo * 1.0001, "载荷下降后越出屈服面: {u:?}");
-        let f = t.force(u[0] / EP_L_LONG * EP_DENOM, 0.0, 0.0, 1500.0, 1.0, EP_NOMINAL);
-        let f_max = t.mu_for_load(1500.0, EP_NOMINAL) * 1500.0;
+        for v in [-0.01f32, -0.001, 0.0, 0.001, 0.01] {
+            let mut st = TirePatchState { u: [0.0, 0.0] };
+            let r = t.step_patch(&mut st, input(v, 0.0, v + 0.001, 4000.0), 1e-4);
+            assert!(r.force.fx.is_finite() && r.force.fy.is_finite(), "v={v}");
+            assert!(r.dfx_ds.is_finite(), "v={v} dfx_ds");
+            let fz = 4000.0;
+            assert!(r.force.fx.abs() <= t.mu_for_load(fz) * fz * 1.02, "v={v} blow-up");
+            assert!(st.u[0].is_finite() && st.u[1].is_finite());
+        }
+    }
+
+    #[test]
+    fn zero_speed_creep_reaches_high_friction_fraction_and_bounded() {
+        let t = tire("45gt");
+        let fz = 4000.0;
+        let mut st = TirePatchState { u: [0.0, 0.0] };
+        let inp = input(0.0, 0.0, 0.005, fz);
+        let mut last = TireResponse::default();
+        for _ in 0..20000 {
+            last = t.step_patch(&mut st, inp, 0.001);
+        }
+        let fmax = t.mu_for_load(fz) * fz;
         assert!(
-            f.fx <= f_max * 1.01,
-            "载荷下降后力 {:.1} > {f_max:.1}",
-            f.fx
+            last.force.fx.abs() > fmax * 0.9,
+            "creep force {:.1} should reach ~friction limit {:.1}",
+            last.force.fx,
+            fmax
         );
+        assert!(st.u[0].is_finite());
+        // state must be capped (phi <= PHI_CAP)
+        let (sx_u, sy_u, _) = t.slip_scales(fz, 1.0, 0.0);
+        let l = t.relax_length_long();
+        let sx = st.u[0] / l;
+        let sy = st.u[1] / t.relax_length_lat();
+        let phi = (sx.abs() / sx_u).hypot(sy.abs() / sy_u);
+        assert!(phi <= PHI_CAP * 1.001, "phi {phi} exceeds PHI_CAP");
     }
 
     #[test]
-    fn high_speed_sliding_keeps_dahl_steady_state() {
+    fn static_hold_zero_force_and_zero_state() {
         let t = tire("45gt");
-        let mut u = [0.0; 2];
-        let mut stuck = false;
-        let v_long = 30.0;
-        let v_slip = 1.0;
-        for _ in 0..2000 {
-            ep_update(&t, &mut u, &mut stuck, [v_slip, 0.0], v_long, EP_FZ, v_long);
+        let mut st = TirePatchState { u: [0.0, 0.0] };
+        let r = t.step_patch(&mut st, input(0.0, 0.0, 0.0, FZ), 0.001);
+        for _ in 0..1000 {
+            let r = t.step_patch(&mut st, input(0.0, 0.0, 0.0, FZ), 0.001);
+            assert!(r.force.fx.abs() < 1e-6 && r.force.fy.abs() < 1e-6, "{:?}", r.force);
         }
-        let expected = v_slip * EP_L_LONG / v_long;
-        assert!(!stuck, "高速不应进入 stick");
+        assert!(st.u[0].abs() < 1e-9 && st.u[1].abs() < 1e-9, "{:?}", st.u);
+        assert!(r.force.fx.is_finite());
+    }
+
+    #[test]
+    fn static_lateral_deflection_gives_lateral_force_and_positive_mz() {
+        let t = tire("45gt");
+        let mut st = TirePatchState { u: [0.0, 0.005] };
+        let r = t.step_patch(&mut st, input(0.0, 0.0, 0.0, FZ), 0.001);
+        assert!(r.force.fy.is_finite() && r.force.fy.abs() > 0.0, "{:?}", r.force);
+        assert!(r.force.mz.is_finite() && r.force.mz.abs() > 0.0, "{:?}", r.force);
+        let zero = t.force_from_normalized_slip(0.0, 0.0, FZ, 1.0, 0.0);
+        assert!(zero.mz.abs() < 1e-6, "zero lateral slip mz≈0: {}", zero.mz);
+    }
+
+    #[test]
+    fn dfx_ds_positive_at_normal_slip_and_state_capped_under_huge_slip() {
+        let t = tire("45gt");
+        let fz = 4000.0;
+        let mut st = TirePatchState { u: [0.0, 0.0] };
+        // small normal longitudinal slip
+        let r = t.step_patch(&mut st, input(10.0, 0.0, 10.0 * 1.02, fz), 0.001);
+        assert!(r.dfx_ds.is_finite() && r.dfx_ds > 0.0, "dfx_ds={}", r.dfx_ds);
+
+        // huge wheel slip saturates; state must be capped to PHI_CAP
+        let mut st = TirePatchState { u: [0.0, 0.0] };
+        for _ in 0..5000 {
+            let _ = t.step_patch(&mut st, input(1.0, 0.0, 1.0 + 100.0, fz), 0.001);
+        }
+        let (sx_u, sy_u, _) = t.slip_scales(fz, 1.0, 0.0);
+        let l = t.relax_length_long();
+        let sx = st.u[0] / l;
+        let sy = st.u[1] / t.relax_length_lat();
+        let phi = (sx.abs() / sx_u).hypot(sy.abs() / sy_u);
+        assert!(phi <= PHI_CAP * 1.001, "phi={phi} exceeds PHI_CAP");
+        assert!(st.u[0].is_finite() && st.u[1].is_finite());
+    }
+
+    #[test]
+    fn camber_thrust_consistency_and_ellipse() {
+        let t = tire("45gt");
+        let fz = 4000.0;
+        let camber = 0.05f32;
+        let fpos = t.force_from_normalized_slip(0.1, 0.05, fz, 1.0, camber);
+        let fneg = t.force_from_normalized_slip(0.1, 0.05, fz, 1.0, -camber);
+        assert!(fpos.fy.is_finite() && fneg.fy.is_finite());
+        // opposite camber signs must change fy
         assert!(
-            (u[0] / expected - 1.0).abs() < 0.01,
-            "高速稳态 u={} expected={expected}",
-            u[0]
+            (fpos.fy - fneg.fy).abs() > 1.0,
+            "camber sign should change fy: {} vs {}",
+            fpos.fy,
+            fneg.fy
+        );
+        let fmax = t.mu_for_load(fz) * fz;
+        let lat_mu_pos = t.lat_mu_with_camber(camber);
+        let lat_mu_neg = t.lat_mu_with_camber(-camber);
+        assert!(
+            (fpos.fy.abs() <= fmax * lat_mu_pos * 1.01),
+            "pos fy {} exceeds ellipse {}",
+            fpos.fy,
+            fmax * lat_mu_pos
+        );
+        assert!(
+            (fneg.fy.abs() <= fmax * lat_mu_neg * 1.01),
+            "neg fy {} exceeds ellipse {}",
+            fneg.fy,
+            fmax * lat_mu_neg
+        );
+        // steady_force camber consistency
+        let mut inp = input(30.0, 0.0, 30.0 * 1.1, fz);
+        inp.camber_rad = camber;
+        let s = t.steady_force(inp);
+        let n = t.force_from_normalized_slip(0.1, 0.0, fz, 1.0, camber);
+        assert!((s.fx - n.fx).abs() < 1e-2, "steady vs normalized fx: {} vs {}", s.fx, n.fx);
+        assert!(s.fy.is_finite());
+        assert!(s.fy.is_finite());
+    }
+
+    #[test]
+    fn contact_half_length_and_peak_slip_finite() {
+        let t = tire("45gt");
+        for fz in [1500.0, 3500.0, 8000.0] {
+            let a = t.contact_half_length_at(fz);
+            assert!(a.is_finite() && a > 0.0, "a={a}");
+            let ps = t.peak_slip_ratio(fz);
+            assert!(ps.is_finite() && ps > 0.0, "peak slip={ps}");
+        }
+        assert!(t.relax_length_long() > 0.0 && t.relax_length_lat() > 0.0);
+    }
+
+    #[test]
+    fn load_drop_clamps_force_within_new_limit() {
+        let t = tire("45gt");
+        let mut st = TirePatchState { u: [0.0, 0.0] };
+        for _ in 0..1000 {
+            t.step_patch(&mut st, input(10.0, 0.0, 10.0 * 1.5, 6000.0), 0.001);
+        }
+        let r = t.step_patch(&mut st, input(10.0, 0.0, 10.0 * 1.5, 1500.0), 0.001);
+        let fmax = t.mu_for_load(1500.0) * 1500.0;
+        assert!(r.force.fx.abs() <= fmax * 1.01, "fx {} > {}", r.force.fx, fmax);
+    }
+
+    #[test]
+    fn high_speed_sliding_steady_state_matches_steady_force() {
+        let t = tire("45gt");
+        let fz = 4000.0;
+        let mut st = TirePatchState { u: [0.0, 0.0] };
+        let inp = input(30.0, 0.0, 31.0, fz);
+        for _ in 0..2000 {
+            t.step_patch(&mut st, inp, 0.001);
+        }
+        let steady = t.steady_force(inp);
+        let r = t.step_patch(&mut st, inp, 0.001);
+        assert!(
+            (r.force.fx - steady.fx).abs() < steady.fx.abs() * 0.02 + 1.0,
+            "stepped {} vs steady {}",
+            r.force.fx,
+            steady.fx
         );
     }
 }

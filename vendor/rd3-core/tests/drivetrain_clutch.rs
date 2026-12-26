@@ -206,7 +206,7 @@ fn braking_to_stop_disengages_and_holds_idle() {
         ..Default::default()
     };
     let mut guard = 0;
-    while v.state().speed_mps > 0.3 && guard < 20000 {
+    while v.state().speed_mps > 0.05 && guard < 20000 {
         v.step(&g, &brake, DT);
         guard += 1;
     }

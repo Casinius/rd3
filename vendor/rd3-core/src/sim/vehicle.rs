@@ -25,6 +25,7 @@
 use glam::{Quat, Vec3};
 
 use super::DiscPatch;
+use super::brush::{TireInput, TirePatchState};
 use super::drivetrain::Drivetrain;
 use super::suspension::Axle;
 use super::{SurfaceProbe, SurfaceProps};
@@ -727,17 +728,10 @@ pub struct Vehicle {
     drivetrain: Drivetrain,
     /// 刷子轮胎模型（每台车按自己的轮胎档案构造）
     brush: crate::sim::brush::BrushTire,
-    /// 接触印迹切向变形（m），`[每轮][纵向, 侧向]`。
-    ///
-    /// 瞬态 brush 的状态；稳态时 `u = v_slip · L / denom`，
-    /// 因此稳态力与纯滑移的 [`crate::sim::brush::BrushTire::force`] 一致。
-    tire_patch_deflection: [[f32; 2]; 4],
-    /// 逐截面切向变形（m），`[每轮][截面][纵向, 侧向]`。
-    tire_slice_deflection: [[[f32; 2]; 5]; 4],
-    /// 单点切向状态是否处于弹塑性 stick。
-    tire_patch_stuck: [bool; 4],
-    /// 逐截面切向状态是否处于弹塑性 stick。
-    tire_slice_stuck: [[bool; 5]; 4],
+    /// 单点胎面切向挠度状态（统一低速 `step_patch` 状态）。
+    tire_patch_state: [TirePatchState; 4],
+    /// 逐截面胎面切向挠度状态，`[每轮][截面]`。
+    tire_slice_state: [[TirePatchState; 5]; 4],
     wheel_candidates: Vec<u32>,
     pub(super) chassis_contacts: Vec<super::ChassisContact>,
     /// 每轮热状态（胎温/胎压、刹车盘温）。
@@ -793,10 +787,8 @@ impl Vehicle {
             chassis_contacts: Vec::with_capacity(super::chassis::MAX_CHASSIS_CONTACTS),
             drivetrain,
             brush,
-            tire_patch_deflection: [[0.0; 2]; 4],
-            tire_slice_deflection: [[[0.0; 2]; 5]; 4],
-            tire_patch_stuck: [false; 4],
-            tire_slice_stuck: [[false; 5]; 4],
+            tire_patch_state: [TirePatchState::default(); 4],
+            tire_slice_state: [[TirePatchState::default(); 5]; 4],
             wheel_candidates: Vec::with_capacity(64),
             thermal: [super::thermal::ThermalState::cold(); 4],
         }
@@ -833,22 +825,12 @@ impl Vehicle {
 
     /// 当前接触印迹切向变形（m），只读诊断/测试用。
     pub fn tire_patch_deflection(&self, wheel: usize) -> [f32; 2] {
-        self.tire_patch_deflection[wheel]
+        self.tire_patch_state[wheel].u
     }
 
     /// 当前逐截面切向变形（m），只读诊断/测试用。
     pub fn tire_slice_deflection(&self, wheel: usize, slice: usize) -> [f32; 2] {
-        self.tire_slice_deflection[wheel][slice]
-    }
-
-    /// 单点切向状态是否在弹塑性 stick。
-    pub fn tire_patch_stuck(&self, wheel: usize) -> bool {
-        self.tire_patch_stuck[wheel]
-    }
-
-    /// 逐截面切向状态是否在弹塑性 stick。
-    pub fn tire_slice_stuck(&self, wheel: usize, slice: usize) -> bool {
-        self.tire_slice_stuck[wheel][slice]
+        self.tire_slice_state[wheel][slice].u
     }
 
     /// 可变访问：仅用于数值兜底（把 NaN 状态复位），不要用它做常规物理修改。
@@ -894,10 +876,8 @@ impl Vehicle {
             ..Default::default()
         });
         self.update_hubs(0.0, 0.0);
-        self.tire_patch_deflection = [[0.0; 2]; 4];
-        self.tire_slice_deflection = [[[0.0; 2]; 5]; 4];
-        self.tire_patch_stuck = [false; 4];
-        self.tire_slice_stuck = [[false; 5]; 4];
+        self.tire_patch_state = [TirePatchState::default(); 4];
+        self.tire_slice_state = [[TirePatchState::default(); 5]; 4];
     }
 
     /// 固定步长推进。`dt` 必须等于 `1.0 / SUBSTEP_HZ`。
@@ -919,7 +899,6 @@ impl Vehicle {
         // `Drivetrain::update`（已是最弱一侧 `n_driven · min(预算)` 公式）。
         // 路面系数 `surface_scale` 从该轮接触截面的载荷加权平均取（与轮胎力同源）；
         // TARMAC = 1.0 时与旧值一致，低附着面 TC 前馈随之下调。
-        let nominal_load_n = self.nominal_load_n();
         let mut traction_cap_n = [0.0f32; 4];
         let mut slip_target = 0.0f32;
         for i in 0..4 {
@@ -941,11 +920,11 @@ impl Vehicle {
                     // 扰动都让轮子滑到下降段甚至正负抖动（AWD 大齿比车原地抖）。
                     traction_cap_n[i] =
                         TRACTION_CAP_FRACTION
-                            * self.brush.mu_for_load(fz, nominal_load_n)
+                            * self.brush.mu_for_load(fz)
                             * self.thermal[i].tire_mu_multiplier()
                             * fz
                             * surface_scale;
-                    let st = self.brush.peak_slip_ratio(fz, nominal_load_n);
+                    let st = self.brush.peak_slip_ratio(fz);
                     slip_target = if slip_target <= 0.0 { st } else { slip_target.min(st) };
                 }
             }
@@ -1024,9 +1003,43 @@ impl Vehicle {
             // 否则重载时刹车能推过轮胎实际摩擦圆，简化 ABS 就失效了。
             // 胎温/胎压乘子也并入这里，与轮胎力保持同一基准。
             let tire_mu_mult = self.thermal[i].tire_mu_multiplier();
-            let brake_mu =
-                self.brush.mu_for_load(fz, nominal_load_n) * surface_scale * tire_mu_mult;
+            let brake_mu = self.brush.mu_for_load(fz) * surface_scale * tire_mu_mult;
             let mut tire_fx = 0.0;
+            // 驱动/制动/手刹扭矩先算出来：轮速隐式更新会用到。
+            let mut brake_power_w = 0.0f32;
+            // 驱动 / 制动扭矩
+            let mut wheel_torque = 0.0;
+            if self.params.is_driven(i) {
+                // 红线保护已改到传动系发动机侧软限转（`redline_torque_factor`）；
+                // 这里不再逐轮硬切，避免开式差速器单侧空转误伤好轮。
+                wheel_torque += drive_torque[i];
+            }
+            if input.brake > 0.0 {
+                // 简化 ABS：制动扭矩按「卡钳能用到的附着」给上限，
+                // 而不是直接给满附着；0.92 是干沥青 ABS 循环 + EBD 分配损失。
+                let brake_fade = self.thermal[i].brake_fade_multiplier();
+                let brake_torque =
+                    input.brake * 0.92 * brake_mu * brake_fade * fz * r * w.spin_vel.signum();
+                wheel_torque -= brake_torque;
+                brake_power_w = (brake_torque * w.spin_vel).abs();
+            }
+            if i >= 2 {
+                wheel_torque -= input.handbrake * 4.0 * brake_mu * fz * r * w.spin_vel.signum();
+            }
+            let inertia_w = {
+                let mut inertia_w = 0.5 * axle.unsprung_kg.min(22.0) * r * r;
+                // 发动机/变速箱惯量折算到轮上：I_ref = I_engine · reduction² / 驱动轮数。
+                if self.params.is_driven(i) && self.drivetrain.gear != 0 {
+                    let driven = match self.params.drive {
+                        DriveLayout::Front | DriveLayout::Rear => 2.0,
+                        DriveLayout::All => 4.0,
+                    };
+                    let ratio = self.drivetrain.reduction;
+                    inertia_w += self.drivetrain.engine_inertia_kg_m2() * ratio * ratio / driven
+                        * self.drivetrain.clutch_inertia_scale();
+                }
+                inertia_w
+            };
             if w.contact {
                 let wheel_dir = yaw * Vec3::Z;
                 let fwd = (wheel_dir - normal * wheel_dir.dot(normal)).normalize_or(body_fwd);
@@ -1040,62 +1053,46 @@ impl Vehicle {
                 let v_long = v_point.dot(fwd);
                 let v_lat = v_point.dot(right);
                 let v_sx = w.spin_vel * r - v_long;
-                w.slip_angle = v_lat.atan2(v_long.abs().max(0.5));
+                w.slip_angle = v_lat.atan2(v_long.abs());
                 w.slip_ratio = (v_sx / v_long.abs().max(2.0)).clamp(-1.5, 1.5);
                 w.slide_speed = v_sx.hypot(v_lat);
-                // 接触印迹切向变形：半隐式一阶松弛，时间常数 L/denom。
-                // 稳态 u = v_slip·L/denom，回灌的等效滑移就等于 v_slip，
-                // 所以稳态力曲线与纯滑移 brush 完全一致。
+                // 统一低速 step_patch：一阶松弛更新胎面挠度并返回力与 dFx/dsx（已裁剪，含 camber thrust）。
                 let surface_mu = surface_scale * tire_mu_mult;
-                let l_long = self.brush.profile.relaxation_length_long_m;
-                let l_lat = self.brush.profile.relaxation_length_lat_m;
-                let denom = super::brush::BrushTire::slip_denominator(v_long);
-                let v_eff = super::brush::BrushTire::update_deflection(
-                    &mut self.tire_patch_deflection[i],
-                    &mut self.tire_patch_stuck[i],
-                    [v_sx, -v_lat],
+                // 负 camber = 轮胎顶部朝车内侧。轮轴右侧抬起（tilt>0）时
+                // 右轮顶部朝左 = 内侧（负 camber），左轮则是正 camber。
+                let camber_rad = -w.tilt_rad * if i % 2 == 1 { 1.0 } else { -1.0 };
+                let mut patch_input = TireInput {
                     v_long,
+                    v_lat,
+                    wheel_surface_speed: w.spin_vel * r,
                     fz,
-                    dt,
-                    denom,
-                    l_long,
-                    l_lat,
-                    &self.brush,
-                    nominal_load_n,
-                    surface_mu,
-                );
-                let brush = self.brush.force_cambermed(
-                    v_eff[0],
-                    v_eff[1],
-                    v_long,
-                    fz,
-                    surface_mu,
-                    nominal_load_n,
-                    // 负 camber = 轮胎顶部朝车内侧。轮轴右侧抬起（tilt>0）时
-                    // 右轮顶部朝左 = 内侧（负 camber），左轮则是正 camber。
-                    -w.tilt_rad * if i % 2 == 1 { 1.0 } else { -1.0 },
-                );
+                    surface_mu_scale: surface_mu,
+                    camber_rad,
+                };
+                // 轮速/胎面挠度耦合用线性化后向 Euler：先取旧胎面状态的
+                // 力与 dFx/du，再解出新的轮速，最后用新轮速推进胎面状态。
+                let omega_old = w.spin_vel;
+                let state_old = self.tire_patch_state[i];
+                let old_resp = self.brush.state_response(&state_old, patch_input);
+                let l_long = self.brush.relax_length_long();
+                let k_long = v_long.abs() / l_long;
+                let d = 1.0 + dt * k_long;
+                let k_u = (old_resp.dfx_ds / l_long).max(0.0);
+                let extra = r * r * dt * dt * k_u / d;
+                let omega = (inertia_w * omega_old
+                    + dt * (wheel_torque - old_resp.force.fx * r)
+                    + r * k_u * dt * dt * (v_long + k_long * state_old.u[0]) / d)
+                    / (inertia_w + extra).max(1e-6);
+                w.spin_vel = if omega.is_finite() { omega } else { omega_old };
+                patch_input.wheel_surface_speed = w.spin_vel * r;
+                let patch_resp = self
+                    .brush
+                    .step_patch(&mut self.tire_patch_state[i], patch_input, dt);
+                let brush = patch_resp.force;
                 w.phi = brush.phi;
-                // camber thrust：轮胎侧倾 γ 产生的线性侧向力
-                // `Fy_γ = -C_γ·γ·Fz`（C_γ 见 TireClass::camber_thrust_coeff）。
-                //
-                // γ 取轮轴 tilt_rad（>0 = 轮轴右侧抬升 → 轮胎顶部偏向 -right），
-                // 力方向沿侧倾方向（顶部倾哪边就推哪边）。
-                // 与滑移侧向力合成后用同一摩擦椭圆裁剪，
-                // 避免 camber thrust 把轮胎推过摩擦圆。
-                let fy_cam =
-                    -self.brush.profile.camber_thrust_coeff * w.tilt_rad * fz;
-                let (fx_clip, fy_clip) = self.brush.clip_combined_cambermed(
-                    brush.fx,
-                    brush.fy + fy_cam,
-                    fz,
-                    surface_mu,
-                    nominal_load_n,
-                    -w.tilt_rad * if i % 2 == 1 { 1.0 } else { -1.0 },
-                );
                 // 单点瞬态 brush 给出总力；逐截面力只负责分布和力矩。
-                let f_total = fwd * fx_clip + right * fy_clip;
-                tire_fx = fx_clip;
+                let f_total = fwd * brush.fx + right * brush.fy;
+                tire_fx = brush.fx;
                 let slices = w.slices;
                 let active_load: f32 = slices
                     .iter()
@@ -1105,8 +1102,7 @@ impl Vehicle {
                 let mut sum_raw = Vec3::ZERO;
                 for (k, s) in slices.iter().enumerate() {
                     if s.load_n <= 1.0 {
-                        self.tire_slice_deflection[i][k] = [0.0; 2];
-                        self.tire_slice_stuck[i][k] = false;
+                        self.tire_slice_state[i][k] = TirePatchState::default();
                         continue;
                     }
                     let n = s.normal;
@@ -1120,31 +1116,20 @@ impl Vehicle {
                         + relative_velocity;
                     let v_long_i = v_point_i.dot(fwd_i);
                     let v_lat_i = v_point_i.dot(right_i);
-                    let v_sx_i = w.spin_vel * r - v_long_i;
-                    let denom_i = super::brush::BrushTire::slip_denominator(v_long_i);
-                    let v_eff_i = super::brush::BrushTire::update_deflection(
-                        &mut self.tire_slice_deflection[i][k],
-                        &mut self.tire_slice_stuck[i][k],
-                        [v_sx_i, -v_lat_i],
-                        v_long_i,
-                        s.load_n,
+                    let slice_input = TireInput {
+                        v_long: v_long_i,
+                        v_lat: v_lat_i,
+                        wheel_surface_speed: w.spin_vel * r,
+                        fz: s.load_n,
+                        surface_mu_scale: s.surface_scale * tire_mu_mult,
+                        camber_rad,
+                    };
+                    let slice_resp = self.brush.step_patch(
+                        &mut self.tire_slice_state[i][k],
+                        slice_input,
                         dt,
-                        denom_i,
-                        l_long,
-                        l_lat,
-                        &self.brush,
-                        nominal_load_n,
-                        s.surface_scale,
                     );
-                    let f = self.brush.force_cambermed(
-                        v_eff_i[0],
-                        v_eff_i[1],
-                        v_long_i,
-                        s.load_n,
-                        s.surface_scale,
-                        nominal_load_n,
-                        -w.tilt_rad * if i % 2 == 1 { 1.0 } else { -1.0 },
-                    );
+                    let f = slice_resp.force;
                     let fw = fwd_i * f.fx + right_i * f.fy;
                     raw[k] = (fw, right_i);
                     sum_raw += fw;
@@ -1191,25 +1176,18 @@ impl Vehicle {
                     applied_sum += f_total;
                     align_moment = normal * (-brush.fy * trail);
                 }
-                // 低速：只衰减 Mz 分量（切向分布 + 拖距），保留 roll/pitch。
-                let t = (self.state.velocity.length() / super::brush::V_MIN).clamp(0.0, 1.0);
-                let ramp = t * t * (3.0 - 2.0 * t);
-                let tangent_mz = tangent_moment.dot(normal);
-                tire_moment += normal * (tangent_mz * ramp - tangent_mz);
-                align_moment *= ramp;
-                turn_mz *= ramp;
                 let mz_total = (tire_moment + align_moment).dot(normal);
                 let slice_force_error = applied_sum - f_total;
                 let applied_normal_n = ground.dot(normal);
                 let roll = -ROLLING_RESISTANCE
                     * (1.0 + rolling * 6.0)
                     * fz
-                    * (v_long / 0.25).clamp(-1.0, 1.0);
+                    * (v_long / 0.1).tanh();
                 let roll_f = fwd * roll;
                 ground += roll_f;
                 tire_moment += (point - center).cross(roll_f);
-                w.force_long_n = fx_clip + roll;
-                w.force_lat_n = fy_clip;
+                w.force_long_n = tire_fx + roll;
+                w.force_lat_n = brush.fy;
                 w.tire_mz_nm = mz_total;
                 w.turn_mz_nm = turn_mz;
                 w.slice_force_error_n = slice_force_error;
@@ -1218,10 +1196,8 @@ impl Vehicle {
                 let horizontal = ground - normal * ground.dot(normal);
                 tire_slip_power_w = (horizontal.length() * w.slide_speed).max(0.0);
             } else {
-                self.tire_patch_deflection[i] = [0.0; 2];
-                self.tire_slice_deflection[i] = [[0.0; 2]; 5];
-                self.tire_patch_stuck[i] = false;
-                self.tire_slice_stuck[i] = [false; 5];
+                self.tire_patch_state[i] = TirePatchState::default();
+                self.tire_slice_state[i] = [TirePatchState::default(); 5];
                 w.force_long_n = 0.0;
                 w.force_lat_n = 0.0;
                 w.slip_ratio = 0.0;
@@ -1238,38 +1214,10 @@ impl Vehicle {
             hub_force[i] = ground.dot(up) - w.suspension_force_n;
             ground_force[i] = ground;
             contact_moment[i] = tire_moment + align_moment;
-            let fx = tire_fx;
-            let mut brake_power_w = 0.0f32;
-            // 驱动 / 制动扭矩
-            let mut wheel_torque = 0.0;
-            if self.params.is_driven(i) {
-                // 红线保护已改到传动系发动机侧软限转（`redline_torque_factor`）；
-                // 这里不再逐轮硬切，避免开式差速器单侧空转误伤好轮。
-                wheel_torque += drive_torque[i];
-            }
-            if input.brake > 0.0 {
-                // 简化 ABS：制动扭矩按「卡钳能用到的附着」给上限，而不是直接
-                // 给满附着——满附着会让所有车 100-0 都比实车短 30%+。
-                //
-                // 系数 0.92 是**唯一**承担「制动时到底能用掉多少峰值附着」的
-                // 参数：干沥青 ABS 循环 + EBD 前后分配损失，实测量级 0.90-0.95。
-                // 这样 μ 就只承担一个职责——轮胎的过弯附着（skidpad 标定）。
-                //
-                // 标定依据（用 0.92 反推的 100-0）：
-                //   S2000 AP2  38.2 m（实车 37.6，60-0 mph 实测换算）
-                //   350Z Nismo 37.8 m（实车 38.2，70-0 mph 实测换算）
-                // 剩下的 Civic FL5 32.7 m 比实车 36.7 m 短 11%：它的 μ=1.35 是
-                // 为补偿加速路径的损失而抬高的（见 clutch::DEFAULT_ENGINE_INERTIA_KG_M2 注释），
-                // 而实车 FL5 的「制动 g / 侧向 g」是 1.03，另两台是 1.12-1.14。
-                // 同一个全局系数无法同时满足这两种比例，取多数车。
-                let brake_fade = self.thermal[i].brake_fade_multiplier();
-                let brake_torque =
-                    input.brake * 0.92 * brake_mu * brake_fade * fz * r * w.spin_vel.signum();
-                wheel_torque -= brake_torque;
-                brake_power_w = (brake_torque * w.spin_vel).abs();
-            }
-            if i >= 2 {
-                wheel_torque -= input.handbrake * 4.0 * brake_mu * fz * r * w.spin_vel.signum();
+            // 离地时轮速只受驱动/制动扭矩作用；接地轮速已在上面与胎面挠度
+            // 耦合做了线性化后向 Euler 隐式更新。
+            if !w.contact {
+                w.spin_vel += wheel_torque * dt / inertia_w.max(1e-6);
             }
             // 热状态：胎面滑移功率加热轮胎，制动功率加热刹车盘，各自对流冷却。
             self.thermal[i].step(tire_slip_power_w, brake_power_w, dt);
@@ -1277,44 +1225,8 @@ impl Vehicle {
             w.brake_temp_c = self.thermal[i].brake_temp_c;
             w.tire_mu_multiplier = self.thermal[i].tire_mu_multiplier();
             w.brake_fade = self.thermal[i].brake_fade_multiplier();
-            // 轮子自转
-            let mut inertia_w = 0.5 * axle.unsprung_kg.min(22.0) * r * r;
-            // 发动机/变速箱惯量折算到轮上：I_ref = I_engine · reduction² / 驱动轮数。
-            // 一挡总减速比 12-18 时这一项是轮子自身惯量的几十倍，缺了它轮子
-            // 会在毫秒内冲过轮胎力峰值（1 kHz 显式积分不稳），起步抖动。
-            if self.params.is_driven(i) && self.drivetrain.gear != 0 {
-                let driven = match self.params.drive {
-                    DriveLayout::Front | DriveLayout::Rear => 2.0,
-                    DriveLayout::All => 4.0,
-                };
-                let ratio = self.drivetrain.reduction;
-                inertia_w += self.drivetrain.engine_inertia_kg_m2() * ratio * ratio / driven
-                    * self.drivetrain.clutch_inertia_scale();
-            }
-            let reaction = -fx * r;
-            let mut omega = w.spin_vel + (wheel_torque + reaction) / inertia_w * dt;
-            // 大齿比起步瞬态限速：|v|<1.5 且 |spin|<15 时轮速每子步最多
-            // 变化 ±8 rad/s。轮胎力-轮速互激（fx 过冲 → 轮子被拖反向 →
-            // brush 力翻符号）会形成 25 Hz 抖动，doff（1 档 18.3:1）回归；
-            // 正常行驶的轮加速度远低于此限制，不受影响。
-            let spin_cap = if self.state.speed_mps.abs() < 1.5
-                && w.spin_vel.abs() < 15.0
-            {
-                8.0
-            } else {
-                f32::INFINITY
-            };
-            // 大齿比起步瞬态限速（见上文 spin_cap 注释）：限制单子步
-            // 轮速变化，防止轮胎力-轮速互激振荡。
-            let d_omega = omega - w.spin_vel;
-            if d_omega.abs() > spin_cap {
-                omega = w.spin_vel + spin_cap * d_omega.signum();
-            }
-            // 静止摩擦：扭矩不够大就锁住，避免无限小晃动
-            if wheel_torque.abs() + reaction.abs() < inertia_w * 0.5 && omega.abs() < 0.8 {
-                omega *= 0.5;
-            }
-            w.spin_vel = omega;
+            // 轮速已在上面完成隐式更新，这里只推进轮上转角相位。
+            let omega = w.spin_vel;
             w.spin = (w.spin + omega * dt).rem_euclid(std::f32::consts::TAU);
         }
 
@@ -1417,14 +1329,6 @@ impl Vehicle {
             torque += (rear_pt - self.state.position).cross(r_df);
         }
 
-        // 静摩擦：低速且无输入时，用车体阻尼吃掉残余蠕动。
-        // 没有这一项，发动机制动 + 轮胎松弛会让车以 0.5 m/s 慢慢爬，静置测试就过不了。
-        let no_input = input.throttle < 0.02 && input.brake < 0.02 && input.handbrake < 0.02;
-        let v_horiz = Vec3::new(self.state.velocity.x, 0.0, self.state.velocity.z);
-        if no_input && self.state.wheels.iter().any(|w| w.contact) && v_horiz.length() < 0.8 {
-            let damp = -v_horiz * (self.params.mass_kg * 20.0);
-            force += damp.clamp_length_max(self.params.mass_kg * GRAVITY * 0.9);
-        }
 
         let rot = self.state.rotation;
         let inv_mass = self.params.sprung_kg.recip();

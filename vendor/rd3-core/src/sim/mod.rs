@@ -23,7 +23,7 @@ mod tire;
 pub mod thermal;
 mod vehicle;
 
-pub use brush::{BrushTire, TireForce};
+pub use brush::{BrushTire, TireForce, TireInput, TirePatchState, TireResponse};
 pub use chassis::{ChassisBox, ChassisContact, reduce_chassis_contacts};
 pub use clutch::{
     Clutch, ClutchInput, ClutchOutput, ClutchSpec, ClutchState, engagement_command,

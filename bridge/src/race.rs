@@ -40,15 +40,27 @@ pub struct Rd3RaceSnapshot {
 pub struct Rd3Race {
     field: RaceField,
     track: TrackData,
+    car_ids: [String; RD3_RACE_CARS],
     poisoned: bool,
 }
 
 impl Rd3Race {
-    fn load(root: &str, track: &str, laps: u32) -> Result<Self, String> {
+    fn load(root: &str, track: &str, laps: u32, player_car: &str) -> Result<Self, String> {
+        if player_car.is_empty() {
+            return Err("player car id must not be empty".into());
+        }
         let root = AssetRoot::new(root);
         let track = root.track(track).map_err(|e| e.to_string())?;
+        let mut car_ids: [String; RD3_RACE_CARS] = std::array::from_fn(|i| SEATS[i].1.to_string());
+        // Keep the three AI seats distinct: if the player takes an AI car,
+        // move the displaced AI driver into the default player car.
+        if let Some(displaced) = car_ids[..PLAYER].iter().position(|id| id == player_car) {
+            car_ids[displaced] = SEATS[PLAYER].1.to_string();
+        }
+        car_ids[PLAYER] = player_car.to_string();
         let mut racers = Vec::with_capacity(RD3_RACE_CARS);
-        for (name, id, pace, offset) in SEATS {
+        for (i, (name, _, pace, offset)) in SEATS.iter().copied().enumerate() {
+            let id = &car_ids[i];
             let vehicle = load_vehicle(&root, id).map_err(|e| format!("{id}: {e}"))?;
             let session = DriveSession::start(vehicle, &track)?;
             let profile = DriverProfile::new(name)
@@ -74,6 +86,7 @@ impl Rd3Race {
         Ok(Self {
             field: RaceField::new(racers, config, length, Some(PLAYER)),
             track,
+            car_ids,
             poisoned: false,
         })
     }
@@ -98,7 +111,7 @@ impl Rd3Race {
                     .find(|s| s.name == racer.profile.name)
                     .unwrap();
                 let mut car_id = [0; 16];
-                for (dst, byte) in car_id.iter_mut().zip(SEATS[i].1.bytes()) {
+                for (dst, byte) in car_id.iter_mut().zip(self.car_ids[i].bytes()) {
                     *dst = byte as c_char;
                 }
                 Rd3RacerSnapshot {
@@ -116,16 +129,18 @@ impl Rd3Race {
     }
 }
 
-/// # Safety
-/// Both arguments must point to live NUL-terminated strings.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rd3_race_create(
+unsafe fn create_race(
     root: *const c_char,
     track: *const c_char,
     laps: u32,
+    player_car: Option<*const c_char>,
 ) -> *mut Rd3Race {
-    if root.is_null() || track.is_null() || laps == 0 {
-        error("race requires root, track and positive lap count");
+    if root.is_null()
+        || track.is_null()
+        || laps == 0
+        || matches!(player_car, Some(p) if p.is_null())
+    {
+        error("race requires root, track, positive lap count and player car");
         return ptr::null_mut();
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
@@ -135,7 +150,13 @@ pub unsafe extern "C" fn rd3_race_create(
         let track = unsafe { CStr::from_ptr(track) }
             .to_str()
             .map_err(|e| e.to_string())?;
-        Rd3Race::load(root, track, laps)
+        let player_car = match player_car {
+            Some(car) => unsafe { CStr::from_ptr(car) }
+                .to_str()
+                .map_err(|e| e.to_string())?,
+            None => SEATS[PLAYER].1,
+        };
+        Rd3Race::load(root, track, laps, player_car)
     }));
     match result {
         Ok(Ok(race)) => Box::into_raw(Box::new(race)),
@@ -148,6 +169,29 @@ pub unsafe extern "C" fn rd3_race_create(
             ptr::null_mut()
         }
     }
+}
+
+/// # Safety
+/// root and track must point to live NUL-terminated strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rd3_race_create(
+    root: *const c_char,
+    track: *const c_char,
+    laps: u32,
+) -> *mut Rd3Race {
+    unsafe { create_race(root, track, laps, None) }
+}
+
+/// # Safety
+/// root, track, and player_car must point to live NUL-terminated strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rd3_race_create_for_car(
+    root: *const c_char,
+    track: *const c_char,
+    laps: u32,
+    player_car: *const c_char,
+) -> *mut Rd3Race {
+    unsafe { create_race(root, track, laps, Some(player_car)) }
 }
 
 /// # Safety
@@ -263,6 +307,17 @@ mod tests {
         unsafe {
             assert!(rd3_race_create(ptr::null(), ptr::null(), 1).is_null());
             assert!(rd3_race_create(c".".as_ptr(), c"don1/rai".as_ptr(), 0).is_null());
+            assert!(
+                rd3_race_create_for_car(ptr::null(), ptr::null(), 1, c"45gt".as_ptr()).is_null()
+            );
+            assert!(
+                rd3_race_create_for_car(c".".as_ptr(), c"don1/rai".as_ptr(), 1, ptr::null())
+                    .is_null()
+            );
+            assert!(
+                rd3_race_create_for_car(c".".as_ptr(), c"don1/rai".as_ptr(), 1, c"".as_ptr())
+                    .is_null()
+            );
             assert_eq!(rd3_race_snapshot(ptr::null(), ptr::null_mut()), ERROR);
             assert_eq!(
                 rd3_race_step(ptr::null_mut(), 0.02, 0, ptr::null(), ptr::null_mut()),
@@ -341,6 +396,48 @@ mod tests {
             assert_eq!(rd3_race_step(race, 0.02, 1, &input, &mut out), OK);
             assert_eq!(out, frozen);
             rd3_race_destroy(race);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires RD3_ASSETS pointing at real assets"]
+    fn race_player_car_selection() {
+        let root = CString::new(std::env::var("RD3_ASSETS").unwrap()).unwrap();
+        let cases: [(&str, [&str; RD3_RACE_CARS]); 4] = [
+            ("ecir", ["gttu", "bgtx", "for1", "ecir"]),
+            ("45gt", ["gttu", "bgtx", "for1", "45gt"]),
+            ("gttu", ["45gt", "bgtx", "for1", "gttu"]),
+            ("bgtx", ["gttu", "45gt", "for1", "bgtx"]),
+        ];
+        unsafe {
+            for (selected, expected) in cases {
+                let car = CString::new(selected).unwrap();
+                let race =
+                    rd3_race_create_for_car(root.as_ptr(), c"don1/rai".as_ptr(), 1, car.as_ptr());
+                assert!(
+                    !race.is_null(),
+                    "{selected}: {:?}",
+                    CStr::from_ptr(rd3_last_error())
+                );
+                let mut out = Rd3RaceSnapshot::default();
+                assert_eq!(rd3_race_snapshot(race, &mut out), OK);
+                for (car, id) in out.cars.iter().zip(expected) {
+                    assert_eq!(
+                        CStr::from_ptr(car.car_id.as_ptr()).to_bytes(),
+                        id.as_bytes(),
+                        "selected {selected}"
+                    );
+                }
+                rd3_race_destroy(race);
+            }
+            let missing = rd3_race_create_for_car(
+                root.as_ptr(),
+                c"don1/rai".as_ptr(),
+                1,
+                c"no-such-car".as_ptr(),
+            );
+            assert!(missing.is_null());
+            assert!(!CStr::from_ptr(rd3_last_error()).to_bytes().is_empty());
         }
     }
 }
