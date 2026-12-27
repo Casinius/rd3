@@ -227,8 +227,8 @@ impl<'a> ContactForceSolver<'a> {
         let phi_comb = phi_x.hypot(phi_y);
         let kx = 2.0 * phi_x;
         let ky = 2.0 * phi_y;
-        let fade_x = self.friction.fade_long(phi_comb).clamp(1e-4, 1.0);
-        let fade_y = self.friction.fade_lat(phi_comb).clamp(1e-4, 1.0);
+        let fade_x = self.friction.fade_long(phi_comb);
+        let fade_y = self.friction.fade_lat(phi_comb);
         let big_k = (kx / fade_x).hypot(ky / fade_y);
         let scalar = if big_k <= 1e-9 {
             0.0

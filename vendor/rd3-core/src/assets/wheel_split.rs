@@ -19,26 +19,26 @@
 //! 后三种里 `1` 是 `WheelBlur` 层，它紧跟在自己的轮子后面。所以按
 //! 「非轮子 primitive 作为分隔符」切出的**连续段**，再把相邻的 `(1,2)` 合并，就得到 4 组。
 //!
-//! # 前后轴判定：几何上做不到
+//! # 前后轴判定：用 parts.json 的帧平移
 //!
 //! 实测轮子包围盒中心：`x = ±0.04 / ±0.11`（左右镜像）、**`z ≈ 0.000`（前后重合）**。
-//! 轮心位置由游戏运行时的 part 系统摆放，**没有烘焙进几何**。所以：
+//! 轮心位置由游戏运行时的 part 系统摆放，没有烘焙进包围盒；但同目录的
+//! `cars/parts.json` 保存了每个 part 的帧平移：
 //!
-//! * **左右**可以判：组中心 `x` 的符号。
-//! * **前后不能判**：z 坐标全是 0。
+//! * 66/66 台车损坏盒 `front_reference_z > 0 > rear_reference_z`（如 `45gt`：
+//!   +2.19 / -2.19），与车身几何 z 范围 `[-2.195, +2.141]` 一致；
+//! * 因此 **+Z 是车头，-Z 是车尾**，按轮组所属 primitive 的帧 z 符号即可
+//!   确定前后轴（后轮更大的车也不再反转）；
+//! * 左右仍由组中心 `x` 的符号判定。
 //!
-//! 前后只能靠惯例假设：[`AxleOrder`]。默认为 `FrontIsLowerZ`——
-//! 但既然 z 都是 0，这个假设等价于"取前两组为前轴"，需要首帧可视化核对。
-//!
-//! 数据侧的证据只够说"游戏认为 -Z 是车头"：
-//! 66/66 台车 `front_reference_z < 0 < rear_reference_z`（如 `45gt`：−2.19 / +2.19），
-//! 而车身几何 z 范围正好 `[-2.195, +2.141]`。
+//! 只有在 `parts.json` 缺失/无法解析时才退回旧的直径聚类（大轮=前轮）兜底。
 
 use std::path::Path;
 
 use serde::Deserialize;
 
 use super::AssetError;
+use super::wheels::part_frame_z_for_primitives;
 
 /// 轮组（一个轮子的所有 primitive）。
 #[derive(Debug, Clone, PartialEq)]
@@ -414,6 +414,7 @@ impl WheelSplit {
                 }
             })
             .collect();
+        let frame_zs = part_frame_z_for_primitives(path);
 
         // 车身 primitive = 所有非轮子
         let mut body: Vec<u32> = info
@@ -522,84 +523,15 @@ impl WheelSplit {
             })
             .collect();
 
-        // ---- 配对：直径相同的是同一轴 ----
+        // ---- 配对：优先按 parts 帧 z（+Z 前 / -Z 后），否则按直径 ----
         //
-        // 实测两种分组顺序都存在，**不能假设 side-major 或 axle-major**：
+        // 有 parts.json 时，四组轮子的真实前后轴直接由帧平移 z 的符号给出：
+        // +Z 是车头、-Z 是车尾（全 66 台车损坏盒 fFrontZ>0>fRearZ，且与车身
+        // 几何一致）。这样后轮更大的车（60gp/spri/goka 等）仍按实际位置编号，
+        // 不会被旧的“大轮=前轮”约定反转，导致物理轮半径与视觉模型转速不符。
         //
-        // | 车 | 4 组的 x | 顺序 |
-        // | --- | --- | --- |
-        // | `45gt` / `msv0` | `+,+,-,-` | 按轴排（前两组同轴） |
-        // | `goka` / `babu` | `+,-,+,-` | 按侧排（同类交替） |
-        //
-        // 唯一稳定的判据：**直径相同（±2 mm）的是同一轴**。
-        // 前轴取直径较大的一对（赛车惯例；卡丁是例外但差仅 3%）。
-        //
-        // 用**最优配对**而不是固定容差：试 3 种两两配对方式，取
-        // 「两对内部直径差之和」最小者。这样：
-        //   * `fbmw` 四轮近似相等（0.5651/0.5605×3）能配上；
-        //   * `spri` 冲刺车四轮直径全不同（0.7561/0.6164/0.6947/0.6164）
-        //     也能配出最合理的 (0.7561,0.6947) + (0.6164,0.6164)。
-        //
-        // 同径车（45gt 等四轮同径）直径代价全为 0，纯直径配对会把
-        // 同侧两轮配成一轴（实测 45gt 前组 +0.11/+0.11、后组 -0.11/-0.11）。
-        // 所以代价里加"同侧异号"惩罚：每组 `center_x`（WheelBlur 最大 |x|，
-        // 符号即左右）的符号必须一正一负才成轴；判不出符号（|cx|<1cm）不罚。
-        let side_of = |gi: usize| -> f32 {
-            let cx = groups[gi].center_x;
-            if cx < -0.01 {
-                -1.0
-            } else if cx > 0.01 {
-                1.0
-            } else {
-                0.0
-            }
-        };
-        let pairings: [[(usize, usize); 2]; 3] =
-            [[(0, 1), (2, 3)], [(0, 2), (1, 3)], [(0, 3), (1, 2)]];
-        let cost = |p: &[(usize, usize); 2]| -> f32 {
-            p.iter()
-                .map(|(i, j)| {
-                    let d = (groups[*i].diameter_m - groups[*j].diameter_m).abs();
-                    let (si, sj) = (side_of(*i), side_of(*j));
-                    // 同侧配对 +0.05（约等于一个中等轮径差），同径车靠它翻盘。
-                    if si != 0.0 && sj != 0.0 && si == sj {
-                        d + 0.05
-                    } else {
-                        d
-                    }
-                })
-                .sum()
-        };
-        let best = pairings
-            .iter()
-            .min_by(|a, b| cost(a).total_cmp(&cost(b)))
-            .expect("至少一种配对");
-        let mut pairs: Vec<(usize, usize, f32)> = best
-            .iter()
-            .map(|(i, j)| {
-                (
-                    *i,
-                    *j,
-                    (groups[*i].diameter_m + groups[*j].diameter_m) * 0.5,
-                )
-            })
-            .collect();
-        if pairs.len() != 2 {
-            return Ok(None);
-        }
-        pairs.sort_by(|a, b| b.2.total_cmp(&a.2));
-        let (f_i, f_j, _) = pairs[0];
-        let (r_i, r_j, _) = pairs[1];
-
-        // ---- 左右：用轮轴 x 偏心（`axle_x`）判定，不再用 primitive 索引 ----
-        //
-        // 实测几何里 4 组的 x 只有 `±0.04`（`45gt`）这种镜像偏移，
-        // 而真实轮距是 `±0.885`（`front_left_wheel_x_m`）——x 是轮宽方向
-        // 的镜像偏移，不是轮距方向的位置。但这个偏移**符号可靠**：
-        // 胎面中心 x < 0 的是左轮，> 0 的是右轮（同侧两轮同号）。
-        //
-        // 每轴内取 `axle_x` 更小者为左（FL/RL），更大者为右（FR/RR）。
-        // `axle_x` 判不出（全 ≈0）时退回 primitive 索引序。
+        // 没有 parts.json 时退回旧配对：直径相同（±2 mm）的是同一轴，取直径
+        // 较大的一对当“前轴”（赛车惯例，但实测 23/66 台后轮更大，只是兜底）。
         let order_lr = |i: usize, j: usize| -> (usize, usize) {
             let (ai, aj) = (groups[i].axle_x, groups[j].axle_x);
             if (ai - aj).abs() > 1e-4 {
@@ -610,8 +542,93 @@ impl WheelSplit {
                 (j, i)
             }
         };
-        let (fl, fr) = order_lr(f_i, f_j);
-        let (rl, rr) = order_lr(r_i, r_j);
+
+        let group_frame_z: Vec<Option<f32>> = groups
+            .iter()
+            .map(|g| {
+                g.primitives
+                    .iter()
+                    .find_map(|&p| {
+                        if is_tread_of(p) {
+                            frame_zs
+                                .as_ref()
+                                .and_then(|zs| zs.get(p as usize).copied().flatten())
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| {
+                        g.primitives.iter().find_map(|&p| {
+                            frame_zs
+                                .as_ref()
+                                .and_then(|zs| zs.get(p as usize).copied().flatten())
+                        })
+                    })
+            })
+            .collect();
+        let front_parts: Vec<usize> = (0..groups.len())
+            .filter(|&i| group_frame_z[i].is_some_and(|z| z > 0.0))
+            .collect();
+        let rear_parts: Vec<usize> = (0..groups.len())
+            .filter(|&i| group_frame_z[i].is_some_and(|z| z < 0.0))
+            .collect();
+
+        let (fl, fr, rl, rr) = if front_parts.len() == 2 && rear_parts.len() == 2 {
+            let (fl, fr) = order_lr(front_parts[0], front_parts[1]);
+            let (rl, rr) = order_lr(rear_parts[0], rear_parts[1]);
+            (fl, fr, rl, rr)
+        } else {
+            // 旧兜底：同径配对（含同侧异号惩罚），大轮对当前轴。
+            let side_of = |gi: usize| -> f32 {
+                let cx = groups[gi].center_x;
+                if cx < -0.01 {
+                    -1.0
+                } else if cx > 0.01 {
+                    1.0
+                } else {
+                    0.0
+                }
+            };
+            let pairings: [[(usize, usize); 2]; 3] =
+                [[(0, 1), (2, 3)], [(0, 2), (1, 3)], [(0, 3), (1, 2)]];
+            let cost = |p: &[(usize, usize); 2]| -> f32 {
+                p.iter()
+                    .map(|(i, j)| {
+                        let d = (groups[*i].diameter_m - groups[*j].diameter_m).abs();
+                        let (si, sj) = (side_of(*i), side_of(*j));
+                        if si != 0.0 && sj != 0.0 && si == sj {
+                            d + 0.05
+                        } else {
+                            d
+                        }
+                    })
+                    .sum()
+            };
+            let best = pairings
+                .iter()
+                .min_by(|a, b| cost(a).total_cmp(&cost(b)))
+                .expect("至少一种配对");
+            let mut pairs: Vec<(usize, usize, f32)> = best
+                .iter()
+                .map(|(i, j)| {
+                    (
+                        *i,
+                        *j,
+                        (groups[*i].diameter_m + groups[*j].diameter_m) * 0.5,
+                    )
+                })
+                .collect();
+            if pairs.len() != 2 {
+                return Ok(None);
+            }
+            pairs.sort_by(|a, b| b.2.total_cmp(&a.2));
+            let (f_i, f_j, _) = pairs[0];
+            let (r_i, r_j, _) = pairs[1];
+            let (fl, fr) = order_lr(f_i, f_j);
+            let (rl, rr) = order_lr(r_i, r_j);
+            (fl, fr, rl, rr)
+        };
+
         let mut wheels = [
             groups[fl].clone(),
             groups[fr].clone(),

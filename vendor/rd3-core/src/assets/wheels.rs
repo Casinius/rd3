@@ -99,6 +99,9 @@ struct PrimBox {
     size_x: f32,
     /// 直径 = Y/Z 里较大的那个。
     diameter: f32,
+    /// `cars/parts.json` 中该 primitive 所属 part 的平移 z（米）；+z 为车头。
+    /// 缺失时退回按轮径猜前后。
+    frame_z: Option<f32>,
 }
 
 #[derive(Deserialize)]
@@ -176,6 +179,52 @@ fn is_tread(name: &str) -> bool {
     name.to_ascii_lowercase().contains("tread")
 }
 
+#[derive(Deserialize)]
+struct PartsEntry {
+    #[serde(default)]
+    f: Vec<Vec<f32>>,
+    #[serde(default)]
+    p: Vec<i32>,
+}
+
+/// 读取车体 GLB 同级的 `cars/parts.json`，返回每个 primitive 所属 part 的
+/// 平移 z（米），用于判定它实际装在前轴（+Z）还是后轴（-Z）。
+///
+/// 轮子 primitive 的几何包围盒本身都在原点附近（轮心由运行时 part 系统摆放），
+/// 只有 parts.json 的帧变换知道四组轮子分别落在哪个 z。旧逻辑仅按直径把大轮
+/// 当前轮，导致 60gp/spri/goka 等后轮更大的车前后半径对调，物理轮速与视觉模型
+/// 的视觉旋转速度对不上。
+pub(super) fn part_frame_z_for_primitives(path: &Path) -> Option<Vec<Option<f32>>> {
+    let cars_dir = path.parent()?.parent()?;
+    let parts_path = cars_dir.join("parts.json");
+    if !parts_path.is_file() {
+        return None;
+    }
+    let rel = path.strip_prefix(cars_dir).ok()?;
+    let key = rel
+        .with_extension("")
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let text = std::fs::read_to_string(parts_path).ok()?;
+    let doc: std::collections::HashMap<String, PartsEntry> = serde_json::from_str(&text).ok()?;
+    let entry = doc.get(&key)?;
+    let mut out = Vec::with_capacity(entry.p.len());
+    for fi in &entry.p {
+        let z = if *fi >= 0 {
+            entry
+                .f
+                .get(*fi as usize)
+                .and_then(|row| row.get(11))
+                .copied()
+        } else {
+            None
+        };
+        out.push(z);
+    }
+    Some(out)
+}
+
 /// 读 GLB 的 JSON chunk（跳过 12 字节头与 chunk 头）。
 fn gltf_json(path: &Path) -> Result<GltfRoot, AssetError> {
     let bytes = std::fs::read(path).map_err(|source| AssetError::Io {
@@ -211,9 +260,13 @@ impl WheelGeometry {
             return Ok(None);
         }
 
+        let frame_zs = part_frame_z_for_primitives(path);
         let mut boxes: Vec<PrimBox> = Vec::new();
+        let mut prim_index = 0usize;
         for mesh in &root.meshes {
             for prim in &mesh.primitives {
+                let this_prim = prim_index;
+                prim_index += 1;
                 let Some(mat) = prim.material else { continue };
                 if !wheel_mats.contains(&mat) {
                     continue;
@@ -239,6 +292,9 @@ impl WheelGeometry {
                     size_x: size[0],
                     // 旋转轴是 X，所以直径是 Y/Z 里较大的那个
                     diameter: size[1].max(size[2]),
+                    frame_z: frame_zs
+                        .as_ref()
+                        .and_then(|zs| zs.get(this_prim).copied().flatten()),
                 });
             }
         }
@@ -250,26 +306,16 @@ impl WheelGeometry {
 
         // ---- 按轴分组 ----
         //
-        // 没有层级信息，只能从几何推断。做法：把轮子 primitive 按**直径**聚类，
-        // 得到 1 或 2 个直径档。
+        // 优先用 `cars/parts.json` 的帧平移：+Z 是车头、-Z 是车尾（全 66 台车
+        // 的损坏盒 fFrontZ>0>fRearZ 与车身几何均一致）。直接分别取 +Z / -Z
+        // 胎面的最大直径，后轮更大的车（60gp/spri/goka 等）不会再被对调。
         //
-        // * 只有 1 档 → 四轮同规格，前后都用它。
-        // * 有 2 档 → 较大的那档和较小的那档分别是前/后轴。
-        //   但要判断哪一档是前轴，几何上做不到（没有 z 信息，两档的包围盒中心
-        //   都在原点附近）。
+        // 轮子 primitive 的包围盒本身都在原点附近（轮心由运行时 part 系统摆放），
+        // 只有 parts.json 知道哪组轮子实际装在哪个 z。parts.json 缺失时才退回
+        // 旧的直径聚类（大轮=前轮）启发式。
         //
-        // 所以：**取较大的档为前轴**。依据是赛车惯例——前轮直径不小于后轮
-        // （F1/GT 前轮略大或相等，卡丁/直线加速车后轮更大是例外但罕见）。
-        // 对 `goka` 卡丁这类后轮更小的车，这样会判反；但半径差只有 2.6%，
-        // 对物理影响可忽略（见 `is_staggered` 阈值）。
-        // ---- 只用**胎面** primitive 判断轴 ----
-        //
-        // 轮辋里有一类 `WheelBlur_*` 面片：直径比轮胎小（`4wdr`: 0.4505 vs 0.6149）、
-        // 且 X 尺寸极薄（0.0158 m）。若把它也当轮子，会算出两个"轴"
-        // 并量出一个 1.6 cm 的胎宽。
-        //
-        // 胎面（`tread.dds/*`）是唯一能同时给出**正确直径与胎宽**的 primitive，
-        // 所以先只拿胎面的直径聚类；没有胎面时才退回全部轮子 primitive。
+        // 只看胎面（`tread.dds/*`）：轮辋 WheelBlur 直径更小、X 极薄，会把
+        // 轴和胎宽都量错；没有胎面时才退回全部轮子 primitive。
         let tread_boxes: Vec<&PrimBox> = boxes.iter().filter(|b| b.is_tread).collect();
         let source: Vec<&PrimBox> = if tread_boxes.is_empty() {
             boxes.iter().collect()
@@ -277,29 +323,41 @@ impl WheelGeometry {
             tread_boxes
         };
 
+        let front_parts_d = source
+            .iter()
+            .filter(|b| b.frame_z.is_some_and(|z| z > 0.0))
+            .map(|b| b.diameter)
+            .fold(0.0f32, f32::max);
+        let rear_parts_d = source
+            .iter()
+            .filter(|b| b.frame_z.is_some_and(|z| z < 0.0))
+            .map(|b| b.diameter)
+            .fold(0.0f32, f32::max);
+
         let max_d = source.iter().map(|b| b.diameter).fold(0.0f32, f32::max);
-        // 簇内最大直径 >= 全部最大直径的 90% 才算一个真正的主轴
-        // （前后轴半径差通常 < 10%，超过就不是"轴"而是别的几何）
         let min_axle_d = max_d * 0.55;
 
-        let mut diameters: Vec<f32> = source.iter().map(|b| b.diameter).collect();
-        diameters.sort_by(f32::total_cmp);
-        let mut clusters: Vec<Vec<f32>> = Vec::new();
-        for d in diameters {
-            match clusters.last_mut() {
-                Some(last) if (d - last[last.len() - 1]).abs() <= 0.002 => last.push(d),
-                _ => clusters.push(vec![d]),
-            }
-        }
-        clusters.retain(|c| c[c.len() - 1] >= min_axle_d);
-
-        let (front_d, rear_d) = if clusters.len() <= 1 {
-            (max_d, max_d)
+        let (front_d, rear_d) = if front_parts_d > 0.0 && rear_parts_d > 0.0 {
+            (front_parts_d, rear_parts_d)
         } else {
-            // 取最小与最大的两档（忽略中间的过渡档）
-            let small = clusters.first().map(|c| c[0]).unwrap_or(max_d);
-            let large = clusters.last().map(|c| c[0]).unwrap_or(max_d);
-            (large, small)
+            let mut diameters: Vec<f32> = source.iter().map(|b| b.diameter).collect();
+            diameters.sort_by(f32::total_cmp);
+            let mut clusters: Vec<Vec<f32>> = Vec::new();
+            for d in diameters {
+                match clusters.last_mut() {
+                    Some(last) if (d - last[last.len() - 1]).abs() <= 0.002 => last.push(d),
+                    _ => clusters.push(vec![d]),
+                }
+            }
+            clusters.retain(|c| c[c.len() - 1] >= min_axle_d);
+            if clusters.len() <= 1 {
+                (max_d, max_d)
+            } else {
+                // 旧启发式：取最小与最大的两档（忽略中间的过渡档）
+                let small = clusters.first().map(|c| c[0]).unwrap_or(max_d);
+                let large = clusters.last().map(|c| c[0]).unwrap_or(max_d);
+                (large, small)
+            }
         };
 
         // 按直径分派 primitive 到前后轴，再各自取胎面宽度

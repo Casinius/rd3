@@ -14,7 +14,9 @@
 //! # 物理量级
 //!
 //! 胎温热容 `C_tire = 2.0 kJ/K`（225 宽轮胎约 10 kg 橡胶+轮辋热容），
-//! 冷却用一阶对流 `k = 20 W/K`（轮胎橡胶导热差、散热慢：时间常数 100 s）。
+//! 静止自然对流 `k = 20 W/K`（时间常数 100 s）；行驶时迎面气流带来
+//! 额外强制散热，每 1 m/s 车速增加 `1 W/K`（约 30 m/s 时时间常数降至
+//! 40 s），滑移积累的热量会在正常行驶中逐渐散掉。
 //! 所以「冷胎 → 最佳工作温 80°C」需要约 6×10⁴ J 的滑移功，相当于 3 秒内
 //! 持续侧滑 20 kW —— 比赛中两三圈才能热起来，符合真实。
 //!
@@ -31,8 +33,12 @@ pub const AMBIENT_C: f32 = 20.0;
 
 /// 轮胎热容量（J/K）。
 const TIRE_HEAT_CAPACITY_J_PER_K: f32 = 2000.0;
-/// 轮胎对空气的一阶换热系数（W/K）。
+/// 轮胎静止时对空气的一阶换热系数（W/K）。
 const TIRE_COOLING_W_PER_K: f32 = 20.0;
+/// 行驶气流带来的附加轮胎换热系数（每 m/s 车速增加的 W/K）。
+const TIRE_AIRFLOW_COOLING_W_PER_K_PER_MPS: f32 = 1.0;
+/// 气流散热计算的车速上限（m/s），避免异常速度导致数值极端。
+const TIRE_AIRFLOW_COOLING_MAX_SPEED_MPS: f32 = 100.0;
 
 /// 刹车盘热容量（J/K）。
 const BRAKE_HEAT_CAPACITY_J_PER_K: f32 = 1200.0;
@@ -138,16 +144,40 @@ impl ThermalState {
         1.0 - (1.0 - BRAKE_FADE_FLOOR) * hot
     }
 
-    /// 推进一个子步。
+    /// 推进一个子步（无迎面气流的静止/基准情形）。
     ///
     /// * `tire_slip_power_w`：滑移耗散的功率（W，≥0，`≈ |F_slip|·|v_slip|`）
     /// * `brake_power_w`：制动摩擦的功率（W，≥0，`≈ |T_brake|·|ω|`）
     pub fn step(&mut self, tire_slip_power_w: f32, brake_power_w: f32, dt: f32) {
+        self.step_with_airspeed(tire_slip_power_w, brake_power_w, 0.0, dt);
+    }
+
+    /// 推进一个子步，并按迎面气流速度计算轮胎强制对流散热。
+    ///
+    /// 轮胎静止时散热时间常数仍为 100 s；车速越高，轮拱内的气流越强，
+    /// 冷却越接近"正常行驶后热胎逐渐回落"的物理表现。刹车盘沿用原有
+    /// 恒定对流系数。
+    ///
+    /// * `airspeed_mps`：车辆相对空气的速度大小（m/s，≥0）
+    pub fn step_with_airspeed(
+        &mut self,
+        tire_slip_power_w: f32,
+        brake_power_w: f32,
+        airspeed_mps: f32,
+        dt: f32,
+    ) {
         let ambient = AMBIENT_C;
         let p_tire = tire_slip_power_w.max(0.0);
         let p_brake = brake_power_w.max(0.0);
+        let airspeed = if airspeed_mps.is_finite() {
+            airspeed_mps.clamp(0.0, TIRE_AIRFLOW_COOLING_MAX_SPEED_MPS)
+        } else {
+            0.0
+        };
+        let tire_cooling = TIRE_COOLING_W_PER_K
+            + TIRE_AIRFLOW_COOLING_W_PER_K_PER_MPS * airspeed;
         self.tire_temp_c +=
-            ((p_tire - TIRE_COOLING_W_PER_K * (self.tire_temp_c - ambient)) / TIRE_HEAT_CAPACITY_J_PER_K) * dt;
+            ((p_tire - tire_cooling * (self.tire_temp_c - ambient)) / TIRE_HEAT_CAPACITY_J_PER_K) * dt;
         self.brake_temp_c +=
             ((p_brake - BRAKE_COOLING_W_PER_K * (self.brake_temp_c - ambient))
                 / BRAKE_HEAT_CAPACITY_J_PER_K)
@@ -206,6 +236,21 @@ mod tests {
             s.step(0.0, 0.0, 0.001);
         }
         assert!((s.tire_temp_c - AMBIENT_C).abs() < 1.0);
+    }
+
+    #[test]
+    fn airflow_cools_tires_faster_than_stationary() {
+        let mut parked = ThermalState::cold();
+        let mut moving = ThermalState::cold();
+        parked.tire_temp_c = 120.0;
+        moving.tire_temp_c = 120.0;
+        for _ in 0..10_000 {
+            parked.step(0.0, 0.0, 0.001);
+            moving.step_with_airspeed(0.0, 0.0, 30.0, 0.001);
+        }
+        assert!(moving.tire_temp_c < parked.tire_temp_c - 5.0);
+        assert!(moving.tire_temp_c < 100.0);
+        assert!(parked.tire_temp_c < 120.0);
     }
 
     #[test]

@@ -22,6 +22,11 @@ use super::geometry::ContactPatchGeometry;
 use super::rubber::TreadRubberConstitutive;
 use super::types::{FOOTPRINT_NX, FootprintInput, FootprintSliceState, TireForce};
 
+/// 半拉格朗日对流每个内部子步最多跨越的网格单元数（CFL 限制）。
+const FOOTPRINT_MAX_CFL_CELLS: f32 = 0.5;
+/// 单个外部步允许的最大内部子步数，避免异常 dt 造成无界开销。
+const FOOTPRINT_MAX_SUBSTEPS: usize = 16;
+
 /// 固定 `FOOTPRINT_NX` 站的印迹网格与滚动对流参数。
 #[derive(Clone, Copy, Debug)]
 pub struct FootprintGrid {
@@ -121,7 +126,39 @@ pub struct FootprintStepper<'a> {
 }
 
 impl<'a> FootprintStepper<'a> {
+    /// 按每个子步的对流 CFL 计算内部子步数（`min(1..=16)`）。
+    ///
+    /// 外部 dt 过大时，半拉格朗日一步跨越整个印迹会带来明显数值耗散/相位误差；
+    /// 这里只把时间步细分，不改变任何物理系数或稳态方程。
+    fn substep_count(&self, input: &FootprintInput, dt: f32) -> usize {
+        if !dt.is_finite()
+            || dt <= 0.0
+            || !input.v_long.is_finite()
+            || !input.fz_total.is_finite()
+            || input.fz_total <= 1.0
+        {
+            return 1;
+        }
+        let a = self.geometry.half_length_at(input.fz_total);
+        let advance_y = input.v_long.abs() * dt / a.max(1e-4);
+        let dy = 2.0 / FOOTPRINT_NX as f32;
+        let cells = advance_y / dy;
+        let raw = (cells / FOOTPRINT_MAX_CFL_CELLS).ceil();
+        if !raw.is_finite() || raw <= 1.0 {
+            1
+        } else if raw >= FOOTPRINT_MAX_SUBSTEPS as f32 {
+            FOOTPRINT_MAX_SUBSTEPS
+        } else {
+            raw as usize
+        }
+    }
+
     /// 推进一个横向截面的 `FOOTPRINT_NX` 站，更新 `state` 并返回截面力。
+    ///
+    /// 接口契约与单步求解相同；当外部 `dt` 使对流传导数超过半个网格单元时，
+    /// 内部自动等分 `dt` 为多个 CFL 子步（最多 16 个），逐步推进状态并返回
+    /// 最后子步的截面力。子步不改变物理时间、不引入人工阻尼，只提高半拉格朗日
+    /// 对流与局部黏着/滑移投影的时间分辨率。
     ///
     /// 契约（按顺序）：
     /// 1. 校验输入（有限、Fz_total/Fz_slice > 1、dt>0、附着倍率>0），无效则清空
@@ -132,6 +169,24 @@ impl<'a> FootprintStepper<'a> {
     /// 4. camber thrust 作用于截面中心，最终 `(Fx, Fy)` 统一椭圆裁剪并同步缩放
     ///    `Mz`；`trail_m = -Mz/Fy`（可正可负）。
     pub fn step_slice(
+        &self,
+        state: &mut FootprintSliceState,
+        input: FootprintInput,
+        dt: f32,
+    ) -> TireForce {
+        let substeps = self.substep_count(&input, dt);
+        if substeps <= 1 {
+            return self.step_slice_once(state, input, dt);
+        }
+        let sub_dt = dt / substeps as f32;
+        let mut force = TireForce::default();
+        for _ in 0..substeps {
+            force = self.step_slice_once(state, input, sub_dt);
+        }
+        force
+    }
+
+    fn step_slice_once(
         &self,
         state: &mut FootprintSliceState,
         input: FootprintInput,
@@ -205,8 +260,8 @@ impl<'a> FootprintStepper<'a> {
         let sy_slip = v_slip_lat_center / v_ref;
         let phi_comb = (sx_slip.abs() / scales.sigma_long.max(1e-6))
             .hypot(sy_slip.abs() / scales.sigma_lat.max(1e-6));
-        let fade_x = self.friction.fade_long(phi_comb).clamp(1e-4, 1.0);
-        let fade_y = self.friction.fade_lat(phi_comb).clamp(1e-4, 1.0);
+        let fade_x = self.friction.fade_long(phi_comb);
+        let fade_y = self.friction.fade_lat(phi_comb);
 
         let source_long = v_slip_long;
         let inv_shape_x = 1.0 / self.friction.shape_peak.max(1e-6);

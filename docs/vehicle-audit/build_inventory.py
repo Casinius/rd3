@@ -3,6 +3,7 @@
 Writes audit artifacts only under this script's directory. No tuning is applied.
 """
 import hashlib
+import tomllib
 import json
 from pathlib import Path
 
@@ -19,7 +20,7 @@ def digest(p):
 
 def main():
     top = load(ASSETS / 'manifest.json')
-    proto = load(ROOT / 'vendor/rd3-core/data/prototypes.json')['cars']
+    proto = tomllib.loads((ROOT / 'vendor/rd3-core/data/vehicles.toml').read_text())['cars']
     baked = load(HERE / 'effective-baked.json')['cars']
     dec = load(HERE / 'effective-decompiled.json')['cars']
     assert baked == dec, 'baked/decompiled constructor outputs differ'
@@ -64,7 +65,7 @@ def main():
                      'verified_real_data': real, 'flags': flags})
     manifest = {'schema_version': 1, 'audit_date': '2026-12-24', 'mode': 'read-only; proposed corrections not applied',
                 'coverage': {'vehicle_ids': len(rows), 'model_glbs': sum(len(e['glbs']) for e in top['cars']),
-                             'existing_prototype_entries': len(proto), 'constructor_exports_equal_across_asset_roots': True,
+                             'existing_prototype_entries': sum(1 for c in proto.values() if c.get('prototype')), 'constructor_exports_equal_across_asset_roots': True,
                              'real_road_wheel_lock_verified_ids': 0, 'all_real_vehicle_parameters_verified': False},
                 'unknown_convention': 'null means not established, never substitute class prior as real data',
                 'cars': rows}
@@ -84,7 +85,7 @@ def main():
         name = r['asset_model_name'] + ' / ' + ', '.join(g['model'] for g in r['models'])
         lines.append(f"| {r['car_id']} | {name} | {e['mass_kg']:.1f} | {e['wheelbase_m']:.3f} | {e['track_front_m']:.3f}/{e['track_rear_m']:.3f} | {e['max_steer_equivalent_deg']:.3f} | {geometry} | {state} |")
     (HERE / 'ALL_VEHICLES.md').write_text('\n'.join(lines) + '\n')
-    paths = [ROOT/'vendor/rd3-core/src/tuning.rs', ROOT/'vendor/rd3-core/src/sim/vehicle.rs', ROOT/'vendor/rd3-core/src/sim/suspension/mod.rs', ROOT/'vendor/rd3-core/data/prototypes.json', ASSETS/'manifest.json']
+    paths = [ROOT/'vendor/rd3-core/src/tuning.rs', ROOT/'vendor/rd3-core/src/sim/vehicle.rs', ROOT/'vendor/rd3-core/src/sim/suspension/mod.rs', ROOT/'vendor/rd3-core/data/vehicles.toml', ASSETS/'manifest.json']
     hashes = {str(p.relative_to(ROOT)): digest(p) for p in paths}
     for p in sorted((ASSETS/'data/cars').glob('*.json')):
         hashes[str(p.relative_to(ROOT))] = digest(p)

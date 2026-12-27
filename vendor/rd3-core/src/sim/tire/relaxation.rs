@@ -5,8 +5,13 @@
 //!
 //! ```text
 //! du/dt = v_slip - (|v_long| / L) · u
-//! u[n+1] = (u[n] + dt·v_slip) / (1 + dt·|v_long|/L)
+//! u[n+1] = u_eq + (u[n] - u_eq)·exp(-|v_long|·dt/L)
+//! u_eq   = v_slip·L / |v_long|
 //! ```
+//!
+//! 采用该线性 ODE 的**指数积分器**（解析稳态 + 指数衰减），而非隐式欧拉：
+//! 对任意 dt 无条件稳定，且不会在大步长下低估松弛时间常数或产生过冲；
+//! 当 `|v_long|→0` 时自然退化为 `u += dt·v_slip`（静态蠕变/驻车保持）。
 //!
 //! * [`RelaxationModel::is_valid_input`]：输入有效性契约（有限、Fz>1、dt>0）。
 //! * [`RelaxationModel::advance`]：输入 `sigma_long/sigma_lat`（来自摩擦/几何/胶料
@@ -26,6 +31,27 @@ pub struct RelaxationModel {
 }
 
 impl RelaxationModel {
+    /// 指数积分器的稳定标量更新。
+    ///
+    /// 对 `u' = v - k·u`（常系数）精确解为：
+    /// `u(t+dt) = u·e^{-k dt} + v·dt·(1-e^{-k dt})/(k dt)`。
+    /// 这里用 `exp_m1` 计算小 `x` 的 `(1-e^{-x})/x`，避免消去误差；`x` 极小时
+    /// 直接退化为显式增量（此时 `k·dt` 对状态变化可忽略）。
+    #[inline]
+    fn integrate_component(u: f32, v_slip: f32, k: f32, dt: f32) -> f32 {
+        let x = k * dt;
+        if !x.is_finite() || x <= 1e-6 {
+            return u + v_slip * dt;
+        }
+        let alpha = (-x).exp();
+        let one_minus_over_x = if x < 1e-4 {
+            -(-x).exp_m1() / x
+        } else {
+            (1.0 - alpha) / x
+        };
+        u * alpha + v_slip * dt * one_minus_over_x
+    }
+
     /// 从轮胎档案读取并钳制纵/侧向松弛长度（m）：有限时夹在 `0.02..=1.0`，
     /// 非法时分别回退 `0.12 / 0.18`。
     pub fn from_profile(profile: &TireProfile) -> Self {
@@ -89,8 +115,8 @@ impl RelaxationModel {
         let v_sy = -input.v_lat;
         let k_long = input.v_long.abs() / l_long;
         let k_lat = input.v_long.abs() / l_lat;
-        let mut u0 = (state.u[0] + dt * v_sx) / (1.0 + dt * k_long);
-        let mut u1 = (state.u[1] + dt * v_sy) / (1.0 + dt * k_lat);
+        let mut u0 = Self::integrate_component(state.u[0], v_sx, k_long, dt);
+        let mut u1 = Self::integrate_component(state.u[1], v_sy, k_lat, dt);
         if !u0.is_finite() || !u1.is_finite() {
             u0 = 0.0;
             u1 = 0.0;

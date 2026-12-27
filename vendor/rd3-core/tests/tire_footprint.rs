@@ -515,6 +515,36 @@ fn vehicle_low_speed_stable_at_600_and_1000_hz_including_wheel_spin() {
 }
 
 #[test]
+fn footprint_coarse_step_cfl_substeps_match_fine_reference() {
+    let t = tire();
+    let fz = 4000.0;
+    let v_long = 40.0f32;
+    // 组合小滑移：sx=0.005, sy=0.005（v_lat = -sy·v_long），线性区对步长更敏感
+    let inp = fp_input(v_long, -0.005 * v_long, 1.005 * v_long, fz, 0.0);
+
+    // 细参考：dt=0.5 ms（对流每步 <0.35 网格单元）
+    let mut fine = FootprintSliceState::default();
+    let f_fine = settle(&t, &mut fine, inp, 1.0 / 2000.0, 2000);
+
+    // 粗步：dt=5 ms（对流跨越整个印迹、约 13 个网格单元）→ 内部 CFL 自动子步
+    let mut coarse = FootprintSliceState::default();
+    let f_coarse = settle(&t, &mut coarse, inp, 1.0 / 200.0, 200);
+
+    assert!(
+        (f_coarse.fx - f_fine.fx).abs() <= f_fine.fx.abs() * 0.05 + 2.0,
+        "coarse fx {} vs fine {}",
+        f_coarse.fx,
+        f_fine.fx
+    );
+    assert!(
+        (f_coarse.fy - f_fine.fy).abs() <= f_fine.fy.abs() * 0.05 + 2.0,
+        "coarse fy {} vs fine {}",
+        f_coarse.fy,
+        f_fine.fy
+    );
+}
+
+#[test]
 fn footprint_state_is_fixed_size_no_alloc_layout() {
     assert_eq!(
         core::mem::size_of::<FootprintSliceState>(),

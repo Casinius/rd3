@@ -98,7 +98,7 @@ fn doff_pajero_replaces_solid_axle_prior_with_independent() {
 fn jtra_msv3_multilink_overrides_class_prior() {
     // 350Z NISMO（Z33）：前后多连杆（Nissan 2007 press kit、Edmunds、
     // velocityjournal）。Touring 类的 MacPherson 前先验被拓扑覆盖压过；
-    // 轴距/轮距走 stock_axles 实测口径（见 tuning.rs 注释）。
+    // 轴距/轮距走 vehicles.toml 的实测口径（见 tuning.rs 注释）。
     let car = CarData {
         car_id: "jtra".into(),
         mech: MechFile {

@@ -26,6 +26,9 @@
 use glam::{Quat, Vec3};
 
 use super::drivetrain::Drivetrain;
+use super::engine::{
+    DEFAULT_TORQUE_SHAPE_SAMPLES, EngineSpec, synthesize_torque_shape,
+};
 use super::suspension::Axle;
 use super::tire::{
     BrushTire, CarcassVertical, ContactFeature, DiscPatch, FootprintInput, FootprintSliceState,
@@ -161,13 +164,15 @@ pub struct CarParams {
     /// 四驱的中央差速器；两驱车为 `None`，不参与计算。
     pub center_differential: Option<super::differential::Differential>,
     pub gear_ratios: Vec<f32>,
+    /// 牵引力控制初始开关：默认关闭；`vehicles.toml` 的 `traction_control = true` 开启。
+    pub traction_control: bool,
     /// 倒档的反向比（`1/ratio`）。资产没有倒档列：显式假设等于一档。
     pub reverse_ratio_inverse: f32,
     pub idle_rad_s: f32,
     pub redline_rad_s: f32,
     pub torque_shape: Vec<f32>,
-    /// 峰值发动机扭矩。优先用资产 `engine_torque_nm`；缺失/非法时回退 320 N·m。
-    /// 资产该列置信度 low，后续应由原型车数据库校正。
+    /// 峰值发动机扭矩。优先用 `vehicles.toml` 的 `peak_torque_nm`，其次用资产
+    /// `engine_torque_nm`；缺失/非法时回退 320 N·m。
     pub peak_torque_nm: f32,
     /// 局部坐标下的悬挂上支点，顺序 `[FL, FR, RL, RR]`。
     /// y 分量 = `SUSP_MOUNT_ABOVE_CG`（支点在质心上方）。
@@ -288,6 +293,9 @@ impl CarParams {
             _ => DriveLayout::Rear,
         };
 
+        // 前轮锁角上限 30°：资产里的 steering_angle_sin 常把锁角抬到 35–41°
+        // （如 Evo 41°）。轮胎峰值侧偏只有约 6°，超过后大量转角只增加前轮
+        // 刮擦和滑移角，表现为特别推头、转向手感也和其他车不一致。
         let max_steer_rad = m
             .steering_angle_sin
             .and_then(|s| {
@@ -297,7 +305,8 @@ impl CarParams {
                     None
                 }
             })
-            .unwrap_or(30f32.to_radians());
+            .unwrap_or(30f32.to_radians())
+            .min(30f32.to_radians());
 
         // 长方体近似：宽 = 整轮距（2×半轮距），长 = 轴距，高 = 2 × 质心高。
         // 之前 `track_front_m` 语义混乱（半轮距/整距混用）又乘 0.5，
@@ -421,6 +430,55 @@ impl CarParams {
             (f * scale, r * scale, cap)
         };
 
+        // 怠速/断油转速优先用原型真值：资产里这两个值经常被抬到
+        // 1500-2000 / 7500-8300 rpm，会把 torque_shape 在转速轴上
+        // 拉伸，使真实峰值扭矩转速落到形状曲线的低值区。
+        let idle_rad_s = prototype
+            .and_then(|p| p.idle_rpm)
+            .filter(|v| *v > 100.0 && *v < 3000.0)
+            .map(|rpm| rpm * std::f32::consts::TAU / 60.0)
+            .unwrap_or_else(|| m.engine_idle_speed_rad_s.unwrap_or(100.0));
+        let redline_rad_s = prototype
+            .and_then(|p| p.redline_rpm)
+            .filter(|v| *v > 1500.0 && *v < 12000.0)
+            .map(|rpm| rpm * std::f32::consts::TAU / 60.0)
+            .unwrap_or_else(|| m.engine_max_speed_rad_s.unwrap_or(700.0));
+        let peak_torque_nm = prototype
+            .and_then(|p| p.peak_torque_nm)
+            .filter(|t| t.is_finite() && *t > 0.0)
+            .or_else(|| m.engine_torque_nm.filter(|t| t.is_finite() && *t > 0.0))
+            .unwrap_or(320.0);
+        // 扭矩形状优先级：显式 TOML `torque_shape` > 资产实测曲线 > 按发动机
+        // 规格合成的形状。后者只在完全没有实测数据时兜底，不改变现车标定。
+        let torque_shape = prototype
+            .and_then(|p| p.torque_shape.as_ref())
+            .filter(|v| !v.is_empty())
+            .cloned()
+            .or_else(|| {
+                car.curve
+                    .as_ref()
+                    .map(|c| c.normalized())
+                    .filter(|v| !v.is_empty())
+            })
+            .unwrap_or_else(|| {
+                let spec = EngineSpec {
+                    cylinders: prototype
+                        .and_then(|p| p.engine_cylinders)
+                        .unwrap_or(4),
+                    engine_type: prototype.and_then(|p| p.engine_type).unwrap_or_default(),
+                    displacement_l: prototype.and_then(|p| p.engine_displacement_l),
+                    idle_rpm: idle_rad_s * 60.0 / std::f32::consts::TAU,
+                    redline_rpm: redline_rad_s * 60.0 / std::f32::consts::TAU,
+                    peak_torque_rpm: prototype.and_then(|p| p.peak_torque_rpm),
+                    peak_torque_nm: Some(peak_torque_nm),
+                };
+                synthesize_torque_shape(&spec, DEFAULT_TORQUE_SHAPE_SAMPLES)
+            });
+
+        let traction_control = prototype
+            .and_then(|p| p.traction_control)
+            .unwrap_or(false);
+
         Self {
             mass_kg,
             sprung_kg,
@@ -453,42 +511,12 @@ impl CarParams {
             },
             drive,
             gear_ratios,
+            traction_control,
             reverse_ratio_inverse,
-            // 怠速/断油转速优先用原型真值：资产里这两个值经常被抬到
-            // 1500-2000 / 7500-8300 rpm，会把 torque_shape 在转速轴上
-            // 拉伸，使真实峰值扭矩转速落到形状曲线的低值区。
-            idle_rad_s: prototype
-                .and_then(|p| p.idle_rpm)
-                .filter(|v| *v > 100.0 && *v < 3000.0)
-                .map(|rpm| rpm * std::f32::consts::TAU / 60.0)
-                .unwrap_or_else(|| m.engine_idle_speed_rad_s.unwrap_or(100.0)),
-            redline_rad_s: prototype
-                .and_then(|p| p.redline_rpm)
-                .filter(|v| *v > 1500.0 && *v < 12000.0)
-                .map(|rpm| rpm * std::f32::consts::TAU / 60.0)
-                .unwrap_or_else(|| m.engine_max_speed_rad_s.unwrap_or(700.0)),
-            torque_shape: car
-                .curve
-                .as_ref()
-                .and_then(|_| prototype)
-                .and_then(|p| p.torque_shape.as_ref())
-                .filter(|v| !v.is_empty())
-                .cloned()
-                .or_else(|| {
-                    car.curve
-                        .as_ref()
-                        .map(|c| c.normalized())
-                        .filter(|v| !v.is_empty())
-                })
-                .unwrap_or_else(|| vec![0.55, 0.78, 0.92, 1.0, 0.98, 0.9]),
-            peak_torque_nm: car
-                .curve
-                .as_ref()
-                .and_then(|_| crate::assets::prototype_lookup(car.car_id.as_str()))
-                .map(|p| p.peak_torque_nm)
-                .filter(|t| t.is_finite() && *t > 0.0)
-                .or_else(|| m.engine_torque_nm.filter(|t| t.is_finite() && *t > 0.0))
-                .unwrap_or(320.0),
+            idle_rad_s,
+            redline_rad_s,
+            torque_shape,
+            peak_torque_nm,
             wheel_positions: shoes,
             wheel_mount_height_m: mount_height,
             // 限滑差速器先验：方程式/GT 常用机械 LSD（锁止率 0.4，预载 25 N·m），
@@ -931,8 +959,8 @@ impl Vehicle {
         self.drivetrain.diagnostics()
     }
 
-    /// 开关牵引力控制（默认开启）。关闭后前馈限扭与滑移率反馈都不生效，
-    /// 可以观察开放式差速器本身的扭矩分配和单侧空转；仅测试/诊断用。
+    /// 开关牵引力控制（默认关闭；`vehicles.toml` 可逐车开启）。
+    /// 关闭时前馈限扭与滑移率反馈都不生效，可以观察开放式差速器本身的扭矩分配和单侧空转。
     pub fn set_traction_control(&mut self, enabled: bool) {
         self.drivetrain.set_tc_enabled(enabled);
     }
@@ -1496,8 +1524,15 @@ impl Vehicle {
             if !w.contact {
                 w.spin_vel += wheel_torque * dt / inertia_w.max(1e-6);
             }
-            // 热状态：胎面滑移功率加热轮胎，制动功率加热刹车盘，各自对流冷却。
-            self.thermal[i].step(tire_slip_power_w, brake_power_w, dt);
+            // 热状态：胎面滑移功率加热轮胎，制动功率加热刹车盘；轮胎散热
+            // 叠加快速迎面气流的强制冷却，并且复位不会瞬间清零温度。
+            let airspeed_mps = self.state.velocity.length();
+            self.thermal[i].step_with_airspeed(
+                tire_slip_power_w,
+                brake_power_w,
+                airspeed_mps,
+                dt,
+            );
             w.tire_temp_c = self.thermal[i].tire_temp_c;
             w.brake_temp_c = self.thermal[i].brake_temp_c;
             w.tire_mu_multiplier = self.thermal[i].tire_mu_multiplier();
@@ -1862,7 +1897,56 @@ impl std::fmt::Debug for Vehicle {
 
 #[cfg(test)]
 mod tests {
-    use super::{FOOTPRINT_DISTRIBUTED_STEPS, FOOTPRINT_FALLBACK_STEPS, footprint_blend_weight};
+    use super::{
+        CarParams, DEFAULT_TORQUE_SHAPE_SAMPLES, FOOTPRINT_DISTRIBUTED_STEPS,
+        FOOTPRINT_FALLBACK_STEPS, footprint_blend_weight,
+    };
+    use crate::assets::{CarData, Mech, MechFile};
+
+    fn synthetic_car(id: &str) -> CarData {
+        CarData {
+            car_id: id.to_string(),
+            mech: MechFile {
+                named: Mech {
+                    mass_kg: Some(1200.0),
+                    drive_layout: Some("Rear".into()),
+                    ..Default::default()
+                },
+            },
+            sim_mech: None,
+            curve: None,
+        }
+    }
+
+    #[test]
+    fn missing_curve_falls_back_to_synthesized_torque_shape() {
+        let car = synthetic_car("unit_test_no_curve_car");
+        let p = CarParams::from_car(&car);
+        assert_eq!(p.torque_shape.len(), DEFAULT_TORQUE_SHAPE_SAMPLES);
+        assert!(
+            p.torque_shape
+                .iter()
+                .all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0)
+        );
+        let max = p.torque_shape.iter().copied().fold(0.0f32, f32::max);
+        assert!((max - 1.0).abs() < 1e-5, "max={max}");
+        assert!(p.peak_torque_nm > 0.0);
+        assert!(!p.traction_control, "默认应关闭 TC");
+    }
+
+    #[test]
+    fn explicit_config_torque_shape_wins_without_asset_curve() {
+        // `doff` 在 vehicles.toml 里有显式 torque_shape 与 peak_torque_nm。
+        let car = synthetic_car("doff");
+        let p = CarParams::from_car(&car);
+        let cfg = crate::vehicle_config::lookup("doff").expect("doff config");
+        assert_eq!(
+            Some(&p.torque_shape),
+            cfg.torque_shape.as_ref(),
+            "显式配置的 torque_shape 应优先于合成回退"
+        );
+        assert_eq!(p.peak_torque_nm, 350.0);
+    }
 
     #[test]
     fn footprint_blend_weight_continuous_with_steps_thresholds() {

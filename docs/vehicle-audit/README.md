@@ -4,7 +4,7 @@
 
 以下运行补丁已落地到 `vendor/rd3-core`（原 checkout 未动，`UPSTREAM.md` 有记录）：
 
-1. **hs2k / hnsx 悬架拓扑** → 前后双叉臂（见上文校正表）。`sim/suspension/mod.rs` 按 `car_id` 覆盖，`tests/suspension.rs` 覆盖。
+1. **hs2k / hnsx 悬架拓扑** → 前后双叉臂（见上文校正表）。原先 `sim/suspension/mod.rs` 按 `car_id` 覆盖，2026-12-26 已迁入 `vendor/rd3-core/data/suspension.toml`（`suspension_config.rs` 内嵌加载）；`tests/suspension.rs` 与 `tests/suspension_toml.rs` 覆盖。
 2. **hs2k 量产尺寸**（2026-12-24 晚）：AP1/AP2 日本规格页轴距 2.400 m、整轮距 1.470/1.510 m，`tuning.rs::derive_with_body` 按 `car_id` 覆盖轴位 ±1.2 m 与半轮距 0.735/0.755 m。落地前补充的资产适用性检查：轮盘图元在 GLB 里是局部原点图元、由运行时按物理位置摆放，物理 `wheel_positions` 与视觉 `wheel_centers_local` 同源，故 OEM 值不会使轮子脱离车身；车身轮拱开口实测中心 ±1.26 m、宽 0.78 m，与 ±1.2 m 轮位最坏重叠 5 mm；车身半宽 0.874 m 与原厂整宽 1750 mm 一致。`tests/car_dimensions.rs` 断言覆盖与不外溢。本目录 `effective-*.json` 仍是补丁前基线，未静默重导。
 3. **hnsx 量产尺寸**（2026-12-24 晚，同机制）：第一代 NSX 轴距 99.6 in (2530 mm)、前距 1510 mm 在 1991/1997/2005 三个 OEM 规格页一致（跨版本通用，年代歧义不阻塞）；后距 1530 mm 取 1991/1997 OEM 页与日本 NA1 数据，2005 页给 1540 mm、差异 10 mm 记录在案。落地为轴位 ±1.265 m、半轮距 0.755/0.765 m。网格适用性：车身半宽实测 0.897 m 与原厂整宽 1810 mm 吻合；轮拱开口中心 ±1.235/±1.255 m、宽约 0.63/0.71 m，包得住 ±1.265 m 轮位；轮胎盘宽 0.257/0.214 m，轮外缘不超车身。证据见 `sources/nsx-na1-dimensions-search.md`。
 4. **hc06 量产尺寸 + 后悬架构**（2026-12-24 晚，同机制）："Current Civic Type R" 在 2006 年的游戏里指 EP3（FN2 2007 年才上市）；本田官方 factbook（2001.10，已存档 `sources/civic-ep3-2001-specs.md`）与 auto-archive 停产版页（2005.08，摘要检索）轴距均 2.570 m、前后轮距均 1.470 m，全周期不变。落地为轴位 ±1.285 m、半轮距 0.735/0.735 m；同时把 Touring 类别猜错的后悬从多连杆改为双叉臂（factbook 明确 マクファーソン式/ダブルウイッシュボーン式），前麦弗逊保留。网格：半宽 0.859 m 与实车 1695 mm 吻合。注意：该车的 prototype（FL5，质量 1444 kg 等）是年代错配的证据，仍需重标定；CSV 质量 1270 kg 暂保留。
@@ -22,7 +22,11 @@
 
 11. **hs2k 配重落地**（2026-12-25）：`prototypes.json` 里 hs2k 的 `front_weight_bias` 从 0.52 改为 **0.49**（前轴静载占比，对应 49/51）。裁决依据：2001 AP1 与 2004 AP2 两代美规格表（hondanews 全文抽取，证据存 `sources/honda-s2000-2001.md`）一致给出 **49/51**，与第 2 条尺寸落地的「两代一致即落地」同一先例强度；"50/50" 只出现在 2004 chassis 新闻稿正文的宣传口径里，属于营销理想值而非实测整备配分；原 0.52 则完全无出处。该值经 `tuning.rs::front_fraction`（src/tuning.rs:415-427）影响 CG 推导与弹簧目标角载荷，没有其他消费方。corrections.json 对应条目已标注 RESOLVED（其中 57.8 vs 57.9 in 的前距出入仍开放）。测试验证：`cargo test -j2` 除 `tire_transient::standstill_free_wheel_force_is_bounded` 一个**既有**失败外全部通过——隔离实验把 bias 临时还原 0.52 复跑同样失败，证明与本次改动无关；该测试断言停车自由轮力峰峰值 1399.0 N 超过 0.3 f_max 1128.3 N，测试车是合成的 45gt 数据（其 prototype 条目没有 bias 字段），待另行排查。
 
+12. **逐车外部核验首轮落地**（2026-12-26）：按 `research/batch-01.md` 与新增 `research/batch-03.md` 合并高/中置信度字段。① `hc06` 原型从不相干的 FL5（2022）改为真实 EP3（2005）：K20A 202 N·m、JDM 1190 kg、EP3 总齿轮比 [15.56, 10.15, 7.23, 5.77, 4.63, 3.72]、胎宽 205 mm；扭矩曲线形状与 `mu_peak` 仍未证实，保持原值。② `hs2k` 峰值扭矩 300 → 220 N·m（F22C 219.6）、质量 1295 → 1286 kg（2004 US 2835 lb）；`jtra`/`msv3` 峰值扭矩 370 → 363.4 N·m（268 lb-ft）。③ 新增 7 个 car 条目：`4wdr`（1998 Subaru Impreza 22B-STi，2520 mm/1480·1500 mm/1270 kg，前后麦弗逊+线性簧；EV4 多 GLB 共享已标注）、`60gp`（1967 Lotus 49，2413 mm/1524·1549 mm/501 kg，双叉臂+线性簧）、`60gt`（1967 Corvette C2 L88，2489 mm/1443·1463 mm/1440 kg、623 N·m，前双叉臂+线性簧，后轴仅设叶片簧 `leaf`，schema 无 trailing-arm 故后拓扑留类别先验）、`70gt`（1979 Lancia Beta Montecarlo Turbo，2300 mm/1440·1570 mm，前后支柱+线性簧；质量 750–780 vs 890 kg 冲突，不覆盖）、`80gp`（1987 FW11B，2845 mm/1778·1625.6 mm/540 kg，双叉臂+线性簧）、`typr`/`typ2`（EP3，2570 mm/1470·1470 mm/1190 kg/202 N·m，前麦弗逊后双叉臂；typ2 为 Mod 共享同一 mech 已注明）。④ `fpau`/`msv4` 补原型/年份/来源元数据，数值不变。⑤ **`v8su` 新证据与第 10 条冲突**（BA V8 Supercar 1350 kg 等 vs 既有“虚构 TRACK PRO、多 GLB 跨厂混装”结论），未合并，`nicp`/`v8hp`/`v8su` 全部维持现状。测试：`vehicle_config` 单测 + `suspension_toml`/`car_dimensions`/`suspension` 全通过。
+
 尚未落地：`corrections.json` 其余条目（各车转向条件值等）仍保持“仅建议”，待逐车适用性检查。
+
+13. **逐车外部核验第二轮落地**（2026-12-26）：按 `research/batch-07.md`（部分）与 `research/batch-09.md` 合并有来源字段，并补齐 45gt 已存档的原厂扭矩。① `45gt`（W196 R 流线型）：峰值扭矩 250 → 294.2 N·m（官档约 30 mkg = 294.2 N·m，confidence 升为 high）；显式写为前双叉臂扭杆、后扭杆（后摆动轴拓扑仍无法表达，保留 DW 类别先验）。② 新增 `msv1`/`pcch`（Caterham Seven CT7 家族）：轴距 2225 mm（轴位 ±1.1125 m，非 SV 三系一致），前双叉臂+线性簧，后仅 `spring_kind = "linear"`（de Dion 拓扑 schema 无值，留类别先验）；轮距 1270–1446 mm、质量 460–550 kg 随型号变化，不覆盖。③ 新增 `ulti`（2001 Ultima Can-Am）：质量 920 kg（替换游戏 965 kg）、轴距 2560 mm（轴位 ±1.28 m）、前后双叉臂；车身宽 1850 mm 非轮距不换算，扭矩/变速器因版本冲突不覆盖，簧型未注明留先验。④ 新增 `vigp`（1934 Mercedes-Benz W25）：轴距 2725 mm（轴位 ±1.3625 m）、半轮距 0.7365/0.706 m（1473/1412 mm），前双叉臂+螺旋簧线性，后 `spring_kind = "leaf"`（1/4 椭圆）；质量 750/847/819 三方冲突、M25A/M25B 与燃料相关扭矩、胎/齿比均不覆盖；后摆动轴拓扑 schema 无值，留类别先验；摩擦减振器和肘节杆运动比未建模。新增 `docs/vehicle-audit/sources/mercedes-w25-1934.md`、`ultima-can-am-2001.md`、`caterham-seven-2002.md`，测试同上。
 
 ## 覆盖范围与结论
 
@@ -58,13 +62,13 @@
 
 ### 2. prototype 与几何
 
-`vendor/rd3-core/data/prototypes.json` 只有 14 条记录；没有 URL、逐字段证据，也没有悬挂结构/轮角上限字段。现有条目的自述 confidence 不等于已经核实。
+`vendor/rd3-core/data/vehicles.toml` 统一承载逐车配置（由原 `prototypes.json`、`tuning.rs` 尺寸/质量覆盖、`suspension.toml` 合并而来）；审计基线含 14 条既有 prototype 条目；2026-12-26 第二批外部核验落地后共 30 个 car 配置项、29 条含 `prototype`（`hnsx` 尚无身份行）。各条没有逐字段 URL 字段，证据主要在 `research/batch-*.md`；自述 confidence 不等于已经核实，也没有普遍收录悬挂结构/轮角上限字段。
 
 - 质量：prototype 的有效质量优先；否则资产质量，缺失时 1200 kg，最终钳在 120–5000 kg。prototype 质量还受 200–5000 kg 有效区间约束。
 - 轴距：轮拱推导的前后轴 z 仅在前正后负、差值至少 1.6 m 时采用；否则 CSV `wheelbase_mm / 1000`，缺失 2.5 m，钳至 1.6–6 m。几何与 CSV 都不是认证尺寸。
 - 前半轮距：优先 `abs(front_left_wheel_x_m)`，再按车身半宽的 0.95–1.35 倍钳制；其它分支及回退见 `tuning.rs`。后轮距主要由前轮距乘 **0.965** 加车身半宽约束得到，**不是独立后轮测量**。
 - 几何方法对车身尺寸取清单第一个 GLB，轮胎几何取首个可测 GLB。多个 GLB 同属一个 ID，不等于每个版本都有独立物理参数。`bgtx` 第一个模型 C5R，却共用名为 VX220 的力学表；`jtra`、`forw`、`v8hp` 等也存在多模型/多版本共享问题。
-- `tuning.toml` 只出现在注释中，没有发现实际加载器；不能把“注释声称支持覆盖”当成已有可用覆盖方案。
+- `tuning.toml` 只出现在注释中，没有发现实际加载器；不能把“注释声称支持覆盖”当成已有可用覆盖方案。2026-12-26 起统一内嵌加载 `vendor/rd3-core/data/vehicles.toml`（加载器 `src/vehicle_config.rs`，说明见 `docs/SUSPENSION_TUNING.md`）：覆盖原型动力/轮胎、轴距/轮距/质量尺寸与悬挂组件 B 层参数；未显式写出的字段仍走几何/类别先验。
 
 ### 3. 弹簧与阻尼
 
@@ -112,7 +116,7 @@
 
 ## 高优先级缺口
 
-- **原型身份**：hc06 既有 2022 FL5、jtra/msv3 既有 2007 Nismo 的引擎轮廓仍待 prototypes.json 完整条目重新匹配（45gt 官方额定约 294 Nm 同属此类）。nicp/v8hp/v8su 的公路 V8 质量与引擎经调查（2026-12-25，落地记录第 10 条）确认为虚构车先验，无可匹配真值，维持现状。doff 公路 Evolution 与 Pajero/Dakar 多模型也不能混同。
+- **原型身份**：hc06 既有 2022 FL5、jtra/msv3 既有 2007 Nismo 的引擎轮廓仍待 prototypes.json 完整条目重新匹配。45gt 的官方额定 294.2 N·m 已于落地记录第 13 条合并，扭矩曲线形状仍待完整条目。nicp/v8hp/v8su 的公路 V8 质量与引擎经调查（2026-12-25，落地记录第 10 条）确认为虚构车先验，无可匹配真值，维持现状。doff 公路 Evolution 与 Pajero/Dakar 多模型也不能混同。
 - **尺寸失真**：fbmw/ffor/for3/irlx 等出现 1.6 m 轴距钳制，dtmx 为 4.8 m，mtru 达 6 m 上限。当前只能断定这些值不宜被叫做真车尺寸，不能靠另一个类别估值补洞。
 - **无法表达的真实结构**：W196 后桥是低铰点单铰摆动半轴。原厂叙述已保存，现有枚举不能准确表达；本轮不新造悬挂模型。1955 的 2350/2210/2150 mm 多轴距进一步要求逐版本确认。
 - **逐赛车版本资料**：V8 Supercar 的 Blueprint 前双叉臂/后多连杆定位的整体桥，不能因为文字里有 multi-link 就等同独立 MultiLink；更不能套公路车 LS1/Boss290 整备质量。比赛规程的最低重与资产模拟总质量也不是同一量——已核实 Blueprint 干重 1355 kg、前双叉臂 coil-over、拾景点/轴距/轮距强制统一（Auto Action PE041），nicp/v8hp/v8su 的调查据此收束（落地记录第 10 条）。

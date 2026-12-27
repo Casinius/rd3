@@ -1,13 +1,20 @@
-//! B 层参数：每轴 6 个可覆盖的标量 + 推导器。
+//! B 层参数：每轴 6 个可覆盖的标量 + 悬挂组件结构（拓扑/弹性元件/运动比/行程/轮胎挠度）+ 推导器。
 //!
-//! # 为什么是这 6 个
+//! # 逐车覆盖入口
+//!
+//! 逐车/逐轴的组件与标量覆盖写在唯一数据文件 `vendor/rd3-core/data/vehicles.toml`
+//! （由 `crate::vehicle_config` 内嵌解析）。本文件只负责“没有覆盖时”的
+//! 车型类别先验和推导；`vehicles.toml` 条目优先于这里的先验。
+//!
+//! # 为什么先只有这些
 //!
 //! 数据核实结论（见 `docs/PLAN.md` §6 与对话记录）：原游戏有**悬挂参数**，没有**悬挂结构**。
 //! 66 台车的 CSV 里没有摆臂长度、摇臂比、侧倾中心高度；`Mech.csv` 与 `SimMech.csv`
 //! 只差标量；105/106 两条“参考点”列在 66 台车上精确等于 ±(101/104 ∓ 0.2 m)，
 //! 且跨车大量重复（−2.39 出现 6 次、−2.19 出现 5 次），说明是**共用模板**而不是逐车几何。
 //!
-//! 所以模板层只暴露每轴 6 个数：
+//! 所以标量层先暴露每轴 6 个数（结构字段见下方补充，全部可由
+//! `vehicles.toml` 逐车覆盖）：
 //!
 //! | 字段 | 含义 | 来源优先级 |
 //! | --- | --- | --- |
@@ -20,6 +27,11 @@
 //!
 //! “推导”= 用 ride frequency 与阻尼比反解刚度/阻尼，而不是照抄 CSV 里那个没有上下文的
 //! `1050 N/mm`；但 CSV 值仍保留为 `source` 字段，便于对照与回归。
+//!
+//! 除这 6 个标量外，每轴还可覆盖：`topology`（连杆拓扑）、`spring_kind`
+//! （弹性元件类型）、`motion_ratio`、`bump_travel_m` / `droop_travel_m`、
+//! `tire_deflection_m`；这些字段在 `derive_with_body` 里先填入类别先验，
+//! 再被 `vehicles.toml` 覆盖。
 //!
 //! 两个真值来自几何，不是推测：`wheel_radius_{front,rear}_m`（轮子包围盒量出来）与
 //! `track_*`（CSV 轮距）。97/97 个车 GLB 都能量到轮径，范围 0.27 m（卡丁）到 1.72 m（怪物卡车）。
@@ -41,7 +53,8 @@ use crate::assets::{CarData, Mech, WheelGeometry, WheelSplit};
 /// 数据给的是“相对软硬”，真实量级由物理决定。
 const CSV_TO_WHEEL: f32 = 15.0;
 
-/// 一个轴（前或后）的 6 个标量。任何一个都可以在 `tuning.toml` 里手写覆盖。
+/// 一个轴（前或后）的完整 B 层参数：6 个标量 + 悬挂组件字段。
+/// 任意字段都可以在 `data/vehicles.toml` 里按轴手写覆盖。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct AxleTuning {
     pub spring_n_per_m: f32,
@@ -50,6 +63,18 @@ pub struct AxleTuning {
     pub camber_gain_per_m: f32,
     pub roll_center_m: f32,
     pub bump_steer_per_m: f32,
+    /// 连杆拓扑（决定几何运动学与默认外倾增益）。
+    pub topology: AxleTopology,
+    /// 弹性元件类型（线性/渐进/扭杆/钢板）。
+    pub spring_kind: SpringKind,
+    /// 轮心位移 / 弹簧位移。
+    pub motion_ratio: f32,
+    /// 静平衡起的压缩行程（m）。
+    pub bump_travel_m: f32,
+    /// 静平衡起的回弹行程（m）。
+    pub droop_travel_m: f32,
+    /// 静载下轮胎垂直挠度（m），决定 `tire_rate = m·g / deflection`。
+    pub tire_deflection_m: f32,
 }
 
 impl AxleTuning {
@@ -74,6 +99,12 @@ impl AxleTuning {
         camber_gain_per_m: 0.70,
         roll_center_m: 0.05,
         bump_steer_per_m: 0.0,
+        topology: AxleTopology::DoubleWishbone,
+        spring_kind: SpringKind::Linear,
+        motion_ratio: 1.0,
+        bump_travel_m: 0.10,
+        droop_travel_m: 0.085,
+        tire_deflection_m: 0.013,
     };
 }
 
@@ -117,6 +148,29 @@ impl CarClass {
         }
     }
 
+    /// 类别先验的悬挂动态常量：
+    /// `(压缩行程 m, 回弹行程 m, 运动比, 轮胎静挠度 m)`。
+    /// 原先散落在 `sim/suspension/mod.rs::Axle::derive`，现集中到这里，
+    /// 以便 `vehicles.toml` 按轴覆盖并让 `CarTuning` 成为唯一参数来源。
+    pub fn dynamics(self) -> (f32, f32, f32, f32) {
+        match self {
+            CarClass::Formula => (0.046, 0.035, 0.75, 0.009),
+            CarClass::GT => (0.078, 0.060, 0.85, 0.013),
+            CarClass::Touring => (0.10, 0.085, 0.95, 0.014),
+            CarClass::Heavy => (0.14, 0.11, 1.0, 0.020),
+        }
+    }
+
+    /// 类别先验的弹性元件类型。
+    pub fn spring_kind(self) -> SpringKind {
+        match self {
+            CarClass::Formula => SpringKind::TorsionBar,
+            CarClass::GT => SpringKind::Linear,
+            CarClass::Touring => SpringKind::Progressive,
+            CarClass::Heavy => SpringKind::Leaf,
+        }
+    }
+
     pub fn classify(mass_kg: f32, _wheelbase_m: f32, body_len_m: f32, body_height_m: f32) -> Self {
         // 车型分类：质量分档为主，车长/车高比识别方程式。
         // 轴距不再参与——轮拱几何量出的轴距和 wheelbase_mm 列一样,
@@ -137,9 +191,11 @@ impl CarClass {
     }
 }
 
-/// 悬架连杆拓扑（只用于先验；具体几何模型在 `sim::suspension`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 悬架连杆拓扑（决定 `sim::suspension::Geometry` 与默认外倾增益）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AxleTopology {
+    #[serde(rename = "macpherson")]
     MacPherson,
     DoubleWishbone,
     MultiLink,
@@ -147,19 +203,41 @@ pub enum AxleTopology {
     Rigid,
 }
 
-/// 按车型类别 + 已知车型拓扑覆盖，返回该轴连杆拓扑。
+/// 弹性元件类型。与 `sim::suspension::spring` 的具体弹簧结构一一对应。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpringKind {
+    Linear,
+    Progressive,
+    TorsionBar,
+    Leaf,
+}
+
+/// 按车型类别先验 + `data/vehicles.toml` 逐车覆盖，返回该轴连杆拓扑。
 ///
-/// 已知车型覆盖（依据见 `docs/vehicle-audit/README.md`）：
-/// * `hs2k` / `hnsx`：前后双叉臂（S2000 两代、第一代 NSX）；
-/// * `hc06`：EP3 前麦弗逊、后双叉臂；
-/// * `doff`：Pajero Evolution 前双叉臂、后多连杆；
-/// * `jtra` / `msv3`：350Z 前后多连杆；
-/// * `goka`：卡丁刚性轴（无悬架）。
+/// 已知车型覆盖已从代码迁移到 `data/vehicles.toml`（依据见
+/// `docs/vehicle-audit/README.md`）：`goka` 刚性轴、`hs2k`/`hnsx` 前后双叉臂、
+/// `hc06` 前麦弗逊后双叉臂、`doff` 前双叉臂后多连杆、`jtra`/`msv3` 前后多连杆。
+/// 没有条目的车（含测试里的合成车）走类别先验。
 pub fn axle_topology(class: CarClass, car_id: &str, front: bool) -> AxleTopology {
+    if let Some(ov) = crate::vehicle_config::suspension_overrides(car_id) {
+        let configured = if front {
+            ov.front.topology
+        } else {
+            ov.rear.topology
+        };
+        if let Some(topology) = configured {
+            return topology;
+        }
+    }
+    base_topology(class, front)
+}
+
+/// 类别先验拓扑（不含逐车覆盖）。
+pub fn base_topology(class: CarClass, front: bool) -> AxleTopology {
     use AxleTopology::*;
-    let base = match class {
-        CarClass::Formula => DoubleWishbone,
-        CarClass::GT => DoubleWishbone,
+    match class {
+        CarClass::Formula | CarClass::GT => DoubleWishbone,
         CarClass::Touring => {
             if front {
                 MacPherson
@@ -168,17 +246,6 @@ pub fn axle_topology(class: CarClass, car_id: &str, front: bool) -> AxleTopology
             }
         }
         CarClass::Heavy => SolidAxle,
-    };
-    if car_id == "goka" {
-        return Rigid;
-    }
-    match (car_id, front) {
-        ("hs2k" | "hnsx", _) => DoubleWishbone,
-        ("hc06", false) => DoubleWishbone,
-        ("doff", true) => DoubleWishbone,
-        ("doff", false) => MultiLink,
-        ("jtra" | "msv3", _) => MultiLink,
-        _ => base,
     }
 }
 
@@ -285,6 +352,8 @@ pub enum FieldSource {
     /// 缺失，用的常量兜底
     #[default]
     Missing,
+    /// 由逐车数据文件（`vehicles.toml`）人工覆盖
+    Override,
 }
 
 /// 推导一台车的 B 层参数。
@@ -306,13 +375,11 @@ pub fn derive_with_body(
     let mech = car.active_mech();
 
     // 原型车覆盖真实整备质量：资产里的 `mass_kg` 是游戏值（hc06 1270 vs
-    // 真实 1444、v8hp 1420 vs 1795）。这里必须用真实质量推导弹簧频率/
+    // EP3 真值 1190、v8hp 1420 vs 1795）。这里必须用真实质量推导弹簧频率/
     // 静载荷，否则弹簧按游戏质量配、车按真实质量压，静态压缩对不上。
-    let mass_kg = stock_mass(&car.car_id)
-        .or_else(|| {
-            crate::assets::prototype_lookup(car.car_id.as_str())
-                .and_then(|p| p.mass_kg)
-        })
+    let vehicle_cfg = crate::vehicle_config::lookup(car.car_id.as_str());
+    let mass_kg = vehicle_cfg
+        .and_then(|p| p.mass_kg)
         .filter(|v| *v > 200.0 && *v < 5000.0)
         .unwrap_or_else(|| mech.mass_kg.unwrap_or(1200.0))
         .clamp(120.0, 5000.0);
@@ -366,62 +433,17 @@ pub fn derive_with_body(
     // 全宽 1695 mm（半宽 0.8475）吻合。只改几何类别级尺寸：弹簧/阻尼/
     // 质量/配重仍是既有先验。来源与边界：
     // docs/vehicle-audit/README.md（rbfx host）。
-    /// 官方干重覆盖（与 stock_axles 同一依据体系）。fpau/msv4 是同一台
-    /// FPA（PalmerSport 重复条目）：官方干重 530 kg（2010 站存档 +
-    /// Wikipedia 同表）。模拟不单独建车手/燃油质量，其他车用接近整备
-    /// 口径的值，干重口径偏轻，边界记在 docs/vehicle-audit/README.md。
-    /// CSV 的 890 kg 与官方值差 68%，按单调先验也不成立（低于卡丁车级）。
-    /// doff：1997-10 日本型式道版 Pajero Evolution E-V55W 5MT，gazoo
-    /// 目录（丰田系第三方目录，非三菱原始资料）车重 1970 kg，覆盖
-    /// CSV 1900；赛道版/Dakar 规格未确认，按道版落地。
-    pub fn stock_mass(car_id: &str) -> Option<f32> {
-        match car_id {
-            "fpau" | "msv4" => Some(530.0),
-            "doff" => Some(1970.0),
-            // 45gt：Mercedes W196 R 流线型（1954），官方档案 829 kg
-            // ready-for-operation（赛车方程无重量规则，即整装可出发态）。
-            // CSV 890 差 7.3%。来源 sources/mercedes-w196-1954-techdata.md。
-            "45gt" => Some(829.0),
+    // 逐车的质量/轴距/轮距/配重/悬挂覆盖统一从 `data/vehicles.toml` 读取；
+    // 没写的字段继续走上面的几何推导与类别先验。
+    let (wheelbase_m, axle_front_z, axle_rear_z) = match vehicle_cfg.and_then(|v| {
+        match (v.wheelbase_m, v.axle_front_z_m, v.axle_rear_z_m) {
+            (Some(wb), Some(fz), Some(rz)) => Some((wb, fz, rz)),
             _ => None,
         }
-    }
-
-    fn stock_axles(car_id: &str) -> Option<(f32, f32, f32, f32, f32)> {
-        // (wheelbase, front axle z, rear axle z, half track front, half track rear)
-        match car_id {
-            "hs2k" => Some((2.4, 1.2, -1.2, 0.735, 0.755)),
-            "hnsx" => Some((2.53, 1.265, -1.265, 0.755, 0.765)),
-            "hc06" => Some((2.57, 1.285, -1.285, 0.735, 0.735)),
-            // FPA 官方尺寸表（2010 站存档 + Wikipedia，见上注释）。
-            "fpau" | "msv4" => Some((2.667, 1.3335, -1.3335, 0.7365, 0.7235)),
-            // doff：gazoo 目录 1997 Pajero Evolution E-V55W 道版：轴距
-            // 2420 mm、前后轮距均 1590 mm（CSV 2820/2560 明显错误）。
-            "doff" => Some((2.42, 1.21, -1.21, 0.795, 0.795)),
-            // jtra/msv3：2007 Nissan 350Z NISMO（velocityjournal 规格表 +
-            // Edmunds/carspecs，见 docs/vehicle-audit/sources/
-            // nissan-350z-nismo-search.md）。英寸换算：轴距 104.3 in =
-            // 2649.2 mm（JDM 目录 2650，差 0.8 mm）；前距 60.5 in =
-            // 1536.7 mm；后距 60.9 in = 1546.9 mm（Edmunds+carspecs 两源
-            // 60.9 vs velocityjournal 一源 60.6，取多数口径，冲突差 7.7 mm
-            // 已记录）。CSV 2800/2280 与 0.965 窄距先验均不采用。
-            "jtra" | "msv3" => Some((2.649, 1.3245, -1.3245, 0.768, 0.773)),
-            // 45gt：Mercedes W196 R 流线型官方技术数据页：轴距 2350 mm
-            // （CSV 2360，差 10 mm）、前距 1330 / 后距 1348 mm（半距
-            // 0.665/0.674）。CSV 的 front_left_wheel_x −0.885 与
-            // front_track_width_mm 1860（半距 0.93）自相矛盾，且 0.885
-            // 大于车身半宽 0.841——封闭流线体下轮盘本应藏于裙内，
-            // 官方值 0.665+盘宽半 0.1255=0.79 < 0.841 ✓。网格交叉：总长
-            // 4.336 ↔ 4360 mm、风挡顶 1.008 ↔ 1020 mm、胎盘 r 0.3775
-            // ↔ 后胎 7.00×16。来源 sources/mercedes-w196-1954-techdata.md。
-            "45gt" => Some((2.35, 1.175, -1.175, 0.665, 0.674)),
-            _ => None,
-        }
-    }
-    let (wheelbase_m, axle_front_z, axle_rear_z) =
-        match stock_axles(&car.car_id) {
-            Some((wb, fz, rz, _, _)) => (wb, Some(fz), Some(rz)),
-            None => (wheelbase_m, axle_front_z, axle_rear_z),
-        };
+    }) {
+        Some((wb, fz, rz)) => (wb, Some(fz), Some(rz)),
+        None => (wheelbase_m, axle_front_z, axle_rear_z),
+    };
     // ---- 轮距 ----
     //
     // 数据里没有可靠的轮距列：
@@ -457,11 +479,16 @@ pub fn derive_with_body(
         Some(half) => (half_track_front_m * 0.965).max(half * 0.95),
         None => half_track_front_m * 0.965,
     };
-    // 量产轮距覆盖（与上面轴距覆盖同一依据，见 stock_axles）。注意两车
+    // 量产轮距覆盖（与上面轴距覆盖同一依据，见 vehicles.toml）。注意两车
     // 后轮距都比前轮距宽（S2000 1.510>1.470、NSX 1530>1510），0.965
     // 窄距先验方向就错了，必须整字段覆盖而不是乘系数。
-    let (half_track_front_m, half_track_rear_m) = match stock_axles(&car.car_id) {
-        Some((_, _, _, front, rear)) => (front, rear),
+    let (half_track_front_m, half_track_rear_m) = match vehicle_cfg.and_then(|v| {
+        match (v.half_track_front_m, v.half_track_rear_m) {
+            (Some(f), Some(r)) => Some((f, r)),
+            _ => None,
+        }
+    }) {
+        Some((front, rear)) => (front, rear),
         None => (half_track_front_m, half_track_rear_m),
     };
     // 车型分类：车长/车高由几何量出（缺失时用轴距近似，长≈轴距×1.8）。
@@ -472,13 +499,18 @@ pub fn derive_with_body(
     let class = CarClass::classify(mass_kg, wheelbase_m, body_len, body_h);
     let (f_hz, r_hz, ratio, rc, _cg, bs) = class.priors();
     // 外倾增益按实际连杆拓扑取先验（后轴保留 ×0.9），而不是车型类平均。
-    let camber_front = camber_gain_prior(axle_topology(class, car.car_id.as_str(), true));
-    let camber_rear = camber_gain_prior(axle_topology(class, car.car_id.as_str(), false)) * 0.9;
+    // `axle_topology` 已经合并了 `vehicles.toml` 的逐车拓扑覆盖。
+    let topo_front = axle_topology(class, car.car_id.as_str(), true);
+    let topo_rear = axle_topology(class, car.car_id.as_str(), false);
+    let camber_front = camber_gain_prior(topo_front);
+    let camber_rear = camber_gain_prior(topo_rear) * 0.9;
+    let (bump_travel_m, droop_travel_m, motion_ratio, tire_deflection_m) = class.dynamics();
+    let spring_kind = class.spring_kind();
 
     // 质心纵向位置：默认车身原点（z=0）。原型数据给出静态前轴载荷占比时，
     // 由前后轴 z 反推 CG：front_share = (cg_z - rear_z) / (front_z - rear_z)。
     let cg_z_m = {
-        let bias = crate::assets::prototype_lookup(car.car_id.as_str())
+        let bias = vehicle_cfg
             .and_then(|p| p.front_weight_bias)
             .filter(|b| b.is_finite() && *b > 0.05 && *b < 0.95);
         match (bias, axle_front_z, axle_rear_z) {
@@ -486,8 +518,13 @@ pub fn derive_with_body(
             _ => 0.0,
         }
     };
-    // 质心在局部原点。无轮拱几何时，物理轮位取 ±轴距/2。
-    let front_bias = front_fraction(axle_z);
+    // 静态前轴载荷占比必须与质心纵向位置一致（与 suspension::Axle::derive 同源）：
+    // `cg_z_m` 由显式 `front_weight_bias` 或原厂几何反推；旧写法只看原始轮拱几何，
+    // 会把配重/轴位覆盖后的前轴静载算错，弹簧刚度前后分配随之偏掉。
+    let front_bias = match (axle_front_z, axle_rear_z) {
+        (Some(f), Some(r)) if f > r => ((cg_z_m - r) / (f - r)).clamp(0.2, 0.8),
+        _ => front_fraction(axle_z),
+    };
     let sprung = mass_kg * SPRUNG_FRACTION;
     let corner_front = sprung * front_bias / 2.0;
     let corner_rear = sprung * (1.0 - front_bias) / 2.0;
@@ -501,16 +538,15 @@ pub fn derive_with_body(
         o * o * corner_rear
     };
 
-    let spring_front = scale_spring(
-        mech.front_spring_rate_n_per_mm.map(|v| v * 1000.0),
-        target_front,
-        mech.rear_spring_rate_n_per_mm.map(|v| v * 1000.0),
-    );
-    let spring_rear = scale_spring(
-        mech.rear_spring_rate_n_per_mm.map(|v| v * 1000.0),
-        target_rear,
-        mech.front_spring_rate_n_per_mm.map(|v| v * 1000.0),
-    );
+    let csv_front = mech.front_spring_rate_n_per_mm.map(|v| v * 1000.0);
+    let csv_rear = mech.rear_spring_rate_n_per_mm.map(|v| v * 1000.0);
+    // CSV 的前后刚度比用来分配前后平衡非常不可靠：逐轴独立缩放到 ±40% 会让
+    // 前后刚度比最高偏到 2.33×，同一套底盘先验下有的车推头、有的车甩尾。
+    // 只保留 CSV 的“整车偏硬/偏软”这一个自由度（前后共用同一比例），
+    // 前后平衡交给静态载荷 + 车型 ride-frequency 先验。
+    let spring_scale = spring_stiffness_scale(csv_front, target_front, csv_rear, target_rear);
+    let spring_front = target_front * spring_scale;
+    let spring_rear = target_rear * spring_scale;
 
     // ARB：原始单位未定，只当相对强度。用“轮心等效刚度”表达，量级与弹簧同阶。
     let arb_scale = 2.5; // 假设：arb_stiffness × 2.5 = 轮心 N/m 量级
@@ -532,6 +568,41 @@ pub fn derive_with_body(
         Some(w) => (w.rear.radius_m, w.rear.width_m),
         None => (radius_f, width_f),
     };
+
+    let mut front = AxleTuning {
+        spring_n_per_m: spring_front,
+        damper_critical_ratio: ratio,
+        arb_n_per_m: arb_front,
+        camber_gain_per_m: camber_front,
+        roll_center_m: rc,
+        bump_steer_per_m: bs,
+        topology: topo_front,
+        spring_kind,
+        motion_ratio,
+        bump_travel_m,
+        droop_travel_m,
+        tire_deflection_m,
+    };
+    let mut rear = AxleTuning {
+        spring_n_per_m: spring_rear,
+        damper_critical_ratio: ratio * 1.05,
+        arb_n_per_m: arb_rear,
+        camber_gain_per_m: camber_rear,
+        roll_center_m: rc + 0.02,
+        bump_steer_per_m: 0.0,
+        topology: topo_rear,
+        spring_kind,
+        motion_ratio,
+        bump_travel_m,
+        droop_travel_m,
+        tire_deflection_m,
+    };
+    // 逐车/逐轴组件覆盖（`data/vehicles.toml`）：只改显式写出的字段。
+    let suspension_override = crate::vehicle_config::suspension_overrides(car.car_id.as_str());
+    if let Some(ov) = suspension_override {
+        ov.front.apply_to(&mut front);
+        ov.rear.apply_to(&mut rear);
+    }
 
     CarTuning {
         car_id: car.car_id.clone(),
@@ -557,22 +628,8 @@ pub fn derive_with_body(
         cg_z_m,
         // GLB 原点 = ride_height 水平面（见字段注释）
         body_origin_height_m: mech.ride_height_m.unwrap_or(0.15),
-        front: AxleTuning {
-            spring_n_per_m: spring_front,
-            damper_critical_ratio: ratio,
-            arb_n_per_m: arb_front,
-            camber_gain_per_m: camber_front,
-            roll_center_m: rc,
-            bump_steer_per_m: bs,
-        },
-        rear: AxleTuning {
-            spring_n_per_m: spring_rear,
-            damper_critical_ratio: ratio * 1.05,
-            arb_n_per_m: arb_rear,
-            camber_gain_per_m: camber_rear,
-            roll_center_m: rc + 0.02,
-            bump_steer_per_m: 0.0,
-        },
+        front,
+        rear,
         csv: CsvSnapshot {
             spring_front_n_per_m: mech.front_spring_rate_n_per_mm.map(|v| v * 1000.0),
             spring_rear_n_per_m: mech.rear_spring_rate_n_per_mm.map(|v| v * 1000.0),
@@ -592,12 +649,18 @@ pub fn derive_with_body(
             } else {
                 FieldSource::Missing
             },
-            spring_and_arb: if mech.front_spring_rate_n_per_mm.is_some() {
+            spring_and_arb: if suspension_override.is_some_and(|ov| ov.overrides_spring_or_arb()) {
+                FieldSource::Override
+            } else if mech.front_spring_rate_n_per_mm.is_some() {
                 FieldSource::Derived
             } else {
                 FieldSource::Prior
             },
-            damper_camber_roll: FieldSource::Prior,
+            damper_camber_roll: if suspension_override.is_some_and(|ov| ov.has_any()) {
+                FieldSource::Override
+            } else {
+                FieldSource::Prior
+            },
             cog_height: if mech.ride_height_m.is_some() {
                 FieldSource::Derived
             } else {
@@ -695,19 +758,30 @@ pub fn wheel_entity_centers(t: &CarTuning, split: &WheelSplit) -> [Vec3; 4] {
     out
 }
 
-/// 把 CSV 刚度换算到“轮心等效刚度”。
+/// 从 CSV 估算**整车**弹簧刚度相对目标的共同缩放系数。
 ///
-/// * 有 CSV 值：按 [`CSV_TO_WHEEL`] 缩放，然后钳制在目标值的 ±40% 内。
-///   保留数据表达的“这台车偏硬/偏软”，但不允许它偏离物理量级。
-/// * 没 CSV 值：直接用目标刚度。
-///
-/// `other_axle` 只用于“完全没有数据时”决定前/后刚度比；这里不用，保留参数是为了
-/// 未来接入真实四角数据时不必改签名。
-fn scale_spring(csv_n_per_m: Option<f32>, target: f32, _other_axle: Option<f32>) -> f32 {
-    match csv_n_per_m.filter(|v| *v > 1_000.0) {
-        Some(csv) => (csv / CSV_TO_WHEEL).clamp(target * 0.6, target * 1.4),
-        None => target,
-    }
+/// CSV 的绝对单位不可靠，前后比值更不可靠（逐轴独立 clamp 会让前后刚度比
+/// 偏离到 2.33×，直接制造推头/甩尾车）。这里把两轴相对目标值的几何平均
+/// 当作整车“偏硬/偏软”的唯一系数，再钳制在 ±40%；前后平衡留给物理目标。
+/// 完全没数据时返回 1.0（直接用目标刚度）。
+fn spring_stiffness_scale(
+    csv_front_n_per_m: Option<f32>,
+    target_front: f32,
+    csv_rear_n_per_m: Option<f32>,
+    target_rear: f32,
+) -> f32 {
+    let normalized = |csv: Option<f32>, target: f32| {
+        csv.filter(|v| *v > 1_000.0 && target > 0.0)
+            .map(|v| v / CSV_TO_WHEEL / target)
+    };
+    let f = normalized(csv_front_n_per_m, target_front);
+    let r = normalized(csv_rear_n_per_m, target_rear);
+    let scale = match (f, r) {
+        (Some(f), Some(r)) => (f * r).sqrt(),
+        (Some(x), None) | (None, Some(x)) => x,
+        (None, None) => 1.0,
+    };
+    if scale.is_finite() { scale.clamp(0.6, 1.4) } else { 1.0 }
 }
 
 #[cfg(test)]
@@ -724,13 +798,26 @@ mod tests {
             let target = o * o * corner;
             // 一台 CSV 刚度是“真实”20 倍的车（实测中位 10 Hz / 目标 2 Hz = 5 倍频率 = 25 倍刚度）
             let csv = target * 25.0;
-            let scaled = scale_spring(Some(csv), target, None);
+            let scaled = target * spring_stiffness_scale(Some(csv), target, None, target);
             let implied_hz = (scaled / corner).sqrt() / std::f32::consts::TAU;
             assert!(
                 (implied_hz - hz).abs() / hz < 0.5,
                 "hz={hz} 缩放后 {implied_hz}"
             );
         }
+    }
+
+    #[test]
+    fn csv_skew_does_not_change_front_rear_balance() {
+        let (tf, tr) = (40_000.0f32, 30_000.0f32);
+        // 前 CSV 给 2× 目标、后给 0.5× 目标：几何平均 = 1，不应改变前后平衡。
+        let s = spring_stiffness_scale(
+            Some(tf * 2.0 * CSV_TO_WHEEL),
+            tf,
+            Some(tr * 0.5 * CSV_TO_WHEEL),
+            tr,
+        );
+        assert!((s - 1.0).abs() < 1e-4, "scale={s}");
     }
 
     #[test]

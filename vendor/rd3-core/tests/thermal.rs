@@ -38,6 +38,8 @@ fn ground() -> FlatGround {
 
 fn spawn() -> Vehicle {
     let mut v = Vehicle::new(&car());
+    // 热模型测试与 TC 默认值无关：显式开启 TC，保持原先的驱动滑移/车速工况。
+    v.set_traction_control(true);
     v.place(Vec3::new(0.0, 1.2, 0.0), 0.0);
     v
 }
@@ -110,6 +112,57 @@ fn repeated_braking_fades_then_recovers() {
     );
     assert!(hot.brake_temp_c > 100.0);
     assert!(hot.brake_fade_multiplier() <= 1.0);
+}
+
+/// 行驶气流让热胎冷却更快；复位本身不会把胎温瞬间清零。
+#[test]
+fn driving_airflow_cools_hot_tires_faster_than_parked() {
+    let make_hot = || {
+        let mut v = spawn();
+        settle(&mut v, 800);
+        let g = ground();
+        let full = VehicleInput { throttle: 1.0, ..Default::default() };
+        while v.state().speed_mps < 27.0 {
+            v.step(&g, &full, DT);
+        }
+        let corner = VehicleInput { throttle: 0.8, steer: 0.35, ..Default::default() };
+        for _ in 0..5000 {
+            v.step(&g, &corner, DT);
+        }
+        v
+    };
+    let mut airborne = make_hot();
+    let mut parked = make_hot();
+    let hot = parked.wheel_thermal(0).tire_temp_c;
+    assert_eq!(
+        airborne.wheel_thermal(0).tire_temp_c.to_bits(),
+        hot.to_bits(),
+        "same deterministic heat cycle"
+    );
+    assert!(hot > 80.0, "corner should overheat tire, got {hot}");
+
+    // 复位只重置位置/传动，不把胎温瞬间清零。
+    parked.respawn(Vec3::new(0.0, 1.2, 0.0), 0.0);
+    assert!((parked.wheel_thermal(0).tire_temp_c - hot).abs() < 1e-4);
+    airborne.respawn(Vec3::new(0.0, 200.0, 0.0), 0.0);
+    assert!((airborne.wheel_thermal(0).tire_temp_c - hot).abs() < 1e-4);
+    // 升空并水平运动：没有车轮滑移加热，只保留迎面气流的强制对流，
+    // 用来单独验证 `Vehicle::step` 把车速传给了热模型的散热项。
+    airborne.set_velocity(Vec3::new(0.0, 0.0, 25.0));
+
+    let g = ground();
+    let coast = VehicleInput::default();
+    for _ in 0..5000 {
+        airborne.step(&g, &coast, DT);
+        parked.step(&g, &coast, DT);
+    }
+    let ta = airborne.wheel_thermal(0).tire_temp_c;
+    let tp = parked.wheel_thermal(0).tire_temp_c;
+    println!(
+        "hot {hot:.1}°C | moving airflow cooled to {ta:.1}°C | parked cooled to {tp:.1}°C"
+    );
+    assert!(ta < tp - 3.0, "moving {ta} should cool faster than parked {tp}");
+    assert!(tp < hot - 1.0, "parked should still cool passively");
 }
 
 /// 同样的操作两次，热状态逐位一致（确定性契约）。

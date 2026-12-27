@@ -16,6 +16,7 @@ mod chassis;
 pub mod clutch;
 mod differential;
 pub mod drivetrain;
+pub mod engine;
 pub mod suspension;
 pub mod tire;
 pub mod thermal;
@@ -29,6 +30,10 @@ pub use clutch::{
 };
 pub use differential::{DiffOutput, Differential, DifferentialState};
 pub use drivetrain::{Drivetrain, DrivetrainDiagnostics};
+pub use engine::{
+    DEFAULT_TORQUE_SHAPE_SAMPLES, EngineSpec, EngineType, synthesize_torque_curve,
+    synthesize_torque_shape,
+};
 pub use thermal::ThermalState;
 pub use tire::{
     BrushTire, ContactFeature, DiscHit, DiscPatch, FOOTPRINT_NX, FootprintInput, FootprintSliceState,

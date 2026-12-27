@@ -45,6 +45,9 @@ fn racer(name: &str, pace: f32, offset: f32) -> Racer {
     let line = square_line();
     let (p, tangent) = line.point_at(0.0);
     let mut vehicle = Vehicle::new(&test_car());
+    // AI 全油门完赛测试与 TC 默认值无关：合成车没有 vehicles.toml 条目，
+    // 这里显式开启 TC，避免把“默认关闭 TC”当成赛道完成能力回归。
+    vehicle.set_traction_control(true);
     vehicle.place(
         p + Vec3::Y * (vehicle.params().cg_height_m + 0.02),
         tangent.x.atan2(tangent.z),

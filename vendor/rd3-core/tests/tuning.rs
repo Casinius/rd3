@@ -77,7 +77,8 @@ fn derive_is_deterministic_and_marks_provenance() {
     assert_eq!(a, b, "推导必须确定性");
     assert_eq!(a.provenance.wheel_radius, FieldSource::Measured);
     assert_eq!(a.provenance.mass_and_dims, FieldSource::Measured);
-    assert_eq!(a.provenance.damper_camber_roll, FieldSource::Prior);
+    // 45gt 在 vehicles.toml 中已显式写入官方前后扭杆/前双叉臂，故阻尼/几何来源为 Override。
+    assert_eq!(a.provenance.damper_camber_roll, FieldSource::Override);
     assert!((a.wheel_radius_front_m - wheel.front.radius_m).abs() < 1e-6);
     assert!(a.front.spring_n_per_m > 0.0 && a.rear.spring_n_per_m > 0.0);
     println!(
@@ -198,7 +199,7 @@ fn car_params_use_prototype_or_asset_torque() {
             .curve
             .as_ref()
             .and_then(|_| rd3_core::assets::prototype_lookup(&entry.car_id))
-            .map(|p| p.peak_torque_nm)
+            .and_then(|p| p.peak_torque_nm)
             .filter(|t| t.is_finite() && *t > 0.0)
             .or(asset_torque)
             .unwrap_or(320.0);

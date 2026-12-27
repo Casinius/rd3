@@ -55,7 +55,8 @@ pub struct Drivetrain {
     pub last_throttle: f32,
     /// TC 当前生效比例（快切慢回的内部状态）。
     tc_applied: f32,
-    /// 牵引力控制总开关（含前馈限扭与滑移率反馈）。默认开启；
+    /// 牵引力控制总开关（含前馈限扭与滑移率反馈）。默认关闭，由
+    /// `CarParams::traction_control` / `vehicles.toml` 逐车开启；
     /// 关闭后发动机扭矩不受电子限扭，用于隔离差速器的机械行为。
     tc_enabled: bool,
     traction_limit_n: f32,
@@ -93,7 +94,7 @@ impl Drivetrain {
             shift_timer: 0.0,
             last_throttle: 0.0,
             tc_applied: 1.0,
-            tc_enabled: true,
+            tc_enabled: params.traction_control,
             traction_limit_n: 0.0,
             torque_limit_nm: 0.0,
             torque_limited: false,
@@ -625,6 +626,15 @@ mod tests {
         open_rear.axle_differential = Differential::Open;
         let spin = driveline_omega(&open_rear, &[0.0, 0.0, 10.0, 90.0]);
         assert_eq!(spin, 50.0);
+    }
+
+    #[test]
+    fn traction_control_follows_car_params() {
+        let mut params = layout_params("Rear");
+        assert!(!params.traction_control, "默认应关闭 TC");
+        assert!(!Drivetrain::new(&params).tc_enabled());
+        params.traction_control = true;
+        assert!(Drivetrain::new(&params).tc_enabled());
     }
 
     #[test]

@@ -596,3 +596,154 @@ fn high_speed_sliding_steady_state_matches_steady_force() {
         steady.fx
     );
 }
+
+#[test]
+fn step_patch_exponential_integrator_matches_fine_substeps() {
+    let t = tire("45gt");
+    let fz = 4000.0;
+    let inp = input(10.0, 0.0, 10.5, fz); // sx = 0.05
+    let l_long = t.relax_length_long();
+    let u_ss = 0.05 * l_long;
+
+    // 一个较大的外部步长（x = |v|dt/L ≈ 0.83）
+    let mut coarse = TirePatchState { u: [0.0, 0.0] };
+    let _ = t.step_patch(&mut coarse, inp, 0.01);
+
+    // 同一物理时间用 100 个细步推进：精确指数解应与细步完全一致。
+    let mut fine = TirePatchState { u: [0.0, 0.0] };
+    for _ in 0..100 {
+        let _ = t.step_patch(&mut fine, inp, 0.0001);
+    }
+    assert!(
+        (coarse.u[0] - fine.u[0]).abs() < u_ss * 1e-4,
+        "coarse u={} vs fine u={}",
+        coarse.u[0],
+        fine.u[0]
+    );
+    assert!(coarse.u[0] > 0.0 && coarse.u[0] < u_ss);
+}
+
+#[test]
+fn step_patch_large_step_relaxes_to_equilibrium_without_overshoot() {
+    let t = tire("45gt");
+    let fz = 4000.0;
+    let inp = input(10.0, 0.0, 10.5, fz);
+    let l_long = t.relax_length_long();
+    let u_ss = 0.05 * l_long;
+
+    // dt = 1 s 远大于 τ = L/|v| = 12 ms；指数积分器应直接接近稳态而非退回 0。
+    let mut st = TirePatchState { u: [0.0, 0.0] };
+    let _ = t.step_patch(&mut st, inp, 1.0);
+    assert!(
+        (st.u[0] - u_ss).abs() < u_ss * 0.05,
+        "u after 1 s = {} expected≈{}",
+        st.u[0],
+        u_ss
+    );
+    assert!(st.u[0] <= u_ss * 1.001, "exponential integrator overshot");
+}
+
+
+#[test]
+fn stribeck_fade_is_c2_continuous_and_preserves_calibration() {
+    let t = tire("45gt");
+    let long_drop = 0.13f32;
+    let phi_fade = 1.6f32;
+
+    // 小滑移段精确保留标定二次式。
+    for phi in [0.0f32, 0.1, 0.3, 0.7, 0.85 * phi_fade] {
+        let want = 1.0 - long_drop * (phi / phi_fade).powi(2);
+        let got = t.friction.fade_long(phi);
+        assert!((got - want).abs() < 1e-5, "phi={phi}: {got} vs {want}");
+    }
+
+    // 全区间单调不增、有界；两端平滑过渡无斜率跳变。
+    let mut prev = t.friction.fade_long(0.0);
+    for i in 1..=4000 {
+        let phi = i as f32 * 0.001;
+        let cur = t.friction.fade_long(phi);
+        assert!(cur <= prev + 1e-6, "fade 非单调 at phi={phi}");
+        assert!((1.0 - long_drop - 1e-5..=1.0 + 1e-5).contains(&cur));
+        prev = cur;
+    }
+    let h = 1e-4;
+    for x_edge in [0.85f32, 1.15] {
+        let phi = x_edge * phi_fade;
+        let left = (t.friction.fade_long(phi) - t.friction.fade_long(phi - h)) / h;
+        let right = (t.friction.fade_long(phi + h) - t.friction.fade_long(phi)) / h;
+        assert!(
+            (left - right).abs() < 5e-3,
+            "x={x_edge}: 左右导数 {left} vs {right}"
+        );
+    }
+    // 饱和终点后保持常值。
+    assert!((t.friction.fade_long(4.0) - (1.0 - long_drop)).abs() < 1e-5);
+
+    // 侧向路径同样 C1、单调。
+    let mut prev_lat = t.friction.fade_lat(0.0);
+    for i in 1..=4000 {
+        let phi = i as f32 * 0.001;
+        let cur = t.friction.fade_lat(phi);
+        assert!(cur <= prev_lat + 1e-6, "lat fade 非单调 at phi={phi}");
+        prev_lat = cur;
+    }
+    assert!((t.friction.fade_lat(4.0) - 0.84).abs() < 1e-5);
+}
+
+#[test]
+fn ellipse_projection_transition_is_continuous_and_bounded() {
+    let t = tire("45gt");
+    let lim_x = 4000.0f32;
+    let lim_y = 3400.0f32;
+
+    // r≤onset 精确不变。
+    let (fx, fy) = t.friction.project_local(0.8 * lim_x, 0.2 * lim_y, lim_x, lim_y);
+    assert!((fx - 0.8 * lim_x).abs() < 1e-2 && (fy - 0.2 * lim_y).abs() < 1e-2);
+
+    // 沿径向扫过 onset：输出幅值单调、不越界、导数连续（无硬裁剪折点）。
+    let dir_x = 0.8f32;
+    let dir_y = 0.6f32; // 方向单位化前的归一化分量
+    let radial = |r: f32| -> f32 {
+        let (fx, fy) = t
+            .friction
+            .project_local(r * dir_x * lim_x, r * dir_y * lim_y, lim_x, lim_y);
+        // 归一化椭圆半径（应为 g(r)）
+        (fx / lim_x).hypot(fy / lim_y)
+    };
+    let mut prev = radial(0.0);
+    for i in 1..=3000 {
+        let r = i as f32 * 0.001;
+        let cur = radial(r);
+        assert!(cur >= prev - 1e-5, "r={r}: 径向输出非单调 {prev} -> {cur}");
+        assert!(cur <= r.min(1.0) + 2e-4, "r={r}: 输出越界 {cur}");
+        prev = cur;
+    }
+    let r0 = 0.999f32;
+    let h = 1e-5;
+    let left = (radial(r0) - radial(r0 - h)) / h;
+    let right = (radial(r0 + h) - radial(r0)) / h;
+    assert!((left - right).abs() < 3e-2, "r0 导数跳变: {left} vs {right}");
+    assert!((left - 1.0).abs() < 3e-2, "弹性段斜率应为 1: {left}");
+
+    // 任意方向大试探力都被压回椭圆内且保持方向。
+    let (fx, fy) = t.friction.project_local(4.0 * lim_x, -2.0 * lim_y, lim_x, lim_y);
+    let r_out = (fx / lim_x).hypot(fy / lim_y);
+    assert!(r_out <= 1.0 + 1e-5 && r_out > 0.95);
+    assert!(fx > 0.0 && fy < 0.0);
+    let dir_in = (4.0f32).hypot(-2.0);
+    let dir_out = (fx / lim_x).hypot(fy / lim_y);
+    assert!((fx / lim_x) / dir_out - 4.0 / dir_in < 1e-2);
+
+    // clip_ellipse 同契约。
+    let (cx, cy) = t.friction.clip_ellipse(0.5 * lim_x, 0.5 * lim_y, lim_x, lim_y);
+    assert!((cx - 0.5 * lim_x).abs() < 1e-2 && (cy - 0.5 * lim_y).abs() < 1e-2);
+    let (cx, cy) = t.friction.clip_ellipse(3.0 * lim_x, 2.0 * lim_y, lim_x, lim_y);
+    let rc = (cx / lim_x).hypot(cy / lim_y);
+    assert!(rc <= 1.0 + 1e-5 && rc > 0.95);
+    assert!(cx > 0.0 && cy > 0.0);
+
+    // 单轴退化不把整站清零。
+    let (ox, oy) = t.friction.project_local(2.0 * lim_x, 50.0, lim_x, 0.0);
+    assert!(ox <= lim_x + 1e-3 && ox > 0.9 * lim_x);
+    assert_eq!(oy, 0.0);
+}

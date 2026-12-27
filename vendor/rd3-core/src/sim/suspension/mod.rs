@@ -3,7 +3,9 @@
 mod geometry;
 pub mod spring;
 use super::vehicle::GRAVITY;
-use crate::tuning::{CarClass, CarTuning, SPRUNG_FRACTION, front_fraction};
+use crate::tuning::{
+    AxleTopology, CarClass, CarTuning, SPRUNG_FRACTION, SpringKind, front_fraction,
+};
 pub use geometry::{Geometry, Linkage, WheelPose};
 use spring::*;
 use std::sync::Arc;
@@ -69,51 +71,35 @@ impl Axle {
         let a = if front { &t.front } else { &t.rear };
         let k = a.spring_n_per_m;
         let c = 2.0 * a.damper_critical_ratio * (mass * SPRUNG_FRACTION * k).sqrt();
-        let (bump, droop, motion_ratio, deflection) = match t.class {
-            _ if t.car_id == "goka" => (0.0, 0.0, 1.0, 0.008),
-            CarClass::Formula => (0.046, 0.035, 0.75, 0.009),
-            CarClass::GT => (0.078, 0.060, 0.85, 0.013),
-            CarClass::Touring => (0.10, 0.085, 0.95, 0.014),
-            CarClass::Heavy => (0.14, 0.11, 1.0, 0.020),
-        };
-        // 拓扑先验 + 已知车型覆盖由 `tuning::axle_topology` 统一决定
-        // （S2000/NSX 双叉臂、EP3 前麦弗逊后双叉臂、Pajero 前双叉臂后多连杆、
-        // 350Z 前后多连杆、卡丁刚性轴）。硬点/运动比/频率仍是类先验。
-        let kind = match crate::tuning::axle_topology(t.class, t.car_id.as_str(), front) {
-            crate::tuning::AxleTopology::MacPherson => Geometry::MacPherson,
-            crate::tuning::AxleTopology::DoubleWishbone => Geometry::DoubleWishbone,
-            crate::tuning::AxleTopology::MultiLink => Geometry::MultiLink,
-            crate::tuning::AxleTopology::SolidAxle => Geometry::SolidAxle,
-            crate::tuning::AxleTopology::Rigid => Geometry::Rigid,
+        let bump = a.bump_travel_m;
+        let droop = a.droop_travel_m;
+        let motion_ratio = a.motion_ratio;
+        let deflection = a.tire_deflection_m;
+        // 拓扑、弹性元件等全部来自 `CarTuning`（`tuning::derive_with_body`
+        // 已合并类别先验和 `vehicles.toml` 的逐车覆盖）。
+        let kind = match a.topology {
+            AxleTopology::MacPherson => Geometry::MacPherson,
+            AxleTopology::DoubleWishbone => Geometry::DoubleWishbone,
+            AxleTopology::MultiLink => Geometry::MultiLink,
+            AxleTopology::SolidAxle => Geometry::SolidAxle,
+            AxleTopology::Rigid => Geometry::Rigid,
         };
         // 输入 k 已经是轮心等效刚度；齿轮/摆臂刚度换算只做一次。
         let rate = k / (motion_ratio * motion_ratio);
-        let spring: Arc<dyn Spring> = match t.class {
-            CarClass::Formula => Arc::new(TorsionBar {
+        let spring: Arc<dyn Spring> = match a.spring_kind {
+            SpringKind::TorsionBar => Arc::new(TorsionBar {
                 nm_per_rad: rate * 0.15 * 0.15,
                 arm_m: 0.15,
             }),
-            CarClass::GT => Arc::new(Linear { rate }),
-            CarClass::Touring => Arc::new(Progressive {
+            SpringKind::Linear => Arc::new(Linear { rate }),
+            SpringKind::Progressive => Arc::new(Progressive {
                 rate,
                 quadratic: rate * 2.5,
             }),
-            CarClass::Heavy => Arc::new(Leaf {
+            SpringKind::Leaf => Arc::new(Leaf {
                 rate,
                 friction_n: preload_n * 0.04,
             }),
-        };
-        // doff（Pajero Evolution）实车是螺旋弹簧、四轮独立，Heavy 类的
-        // Leaf+摩擦预载是整体桥假象；拓扑覆盖（上方）改为独立悬后，
-        // 弹簧元素同步换成既有的 Progressive 数学曲线（非 OEM 标定，
-        // 与 hs2k 的处理一致）。
-        let spring: Arc<dyn Spring> = if t.car_id == "doff" {
-            Arc::new(Progressive {
-                rate,
-                quadratic: rate * 2.5,
-            })
-        } else {
-            spring
         };
         let tire_rate = mass * GRAVITY / deflection;
 

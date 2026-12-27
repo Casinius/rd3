@@ -60,14 +60,8 @@ fn splits_full_fleet() {
                     car.car_id,
                     (s.wheels[2].diameter_m - s.wheels[3].diameter_m).abs()
                 );
-                // 前轴直径不小于后轴（赛车惯例；卡丁是例外但差仅 3%）
-                assert!(
-                    s.wheels[0].diameter_m >= s.wheels[2].diameter_m * 0.95,
-                    "{} 前轴直径 {:.4} 明显小于后轴 {:.4}",
-                    car.car_id,
-                    s.wheels[0].diameter_m,
-                    s.wheels[2].diameter_m
-                );
+                // 前轴直径可以小于后轴：实测 23/66 台车后轮更大（60gp/spri/goka 等）。
+                // 前后轴归属由 parts.json 帧 z 决定，不再用“大轮=前轮”的惯例断言。
             }
             Ok(None) => failed.push(format!("{}(无 4 组)", car.car_id)),
             Err(e) => failed.push(format!("{}({e})", car.car_id)),
@@ -86,29 +80,36 @@ fn splits_full_fleet() {
 #[test]
 fn split_geometry_agrees_with_wheel_geometry() {
     let root = root();
-    for id in ["45gt", "goka", "for1", "msv0", "mtru"] {
+    let top = root.top().expect("manifest");
+    for car in &top.cars {
+        let id = car.car_id.as_str();
         let Some(split) = root.wheel_split(id).expect(id) else {
-            continue;
+            panic!("{id} wheel split");
         };
         let Some(geo) = root.wheel_geometry(id).expect(id) else {
-            continue;
+            panic!("{id} wheel geometry");
         };
-        // 前两组直径应等于 front.radius*2，后两组等于 rear.radius*2
+        // 前两组直径应等于实际前轴 radius*2，后两组等于实际后轴 radius*2
         let front_d = split.wheels[0].diameter_m.max(split.wheels[1].diameter_m);
         let rear_d = split.wheels[2].diameter_m.max(split.wheels[3].diameter_m);
-        println!(
-            "{id:6} 前 {front_d:.4} 后 {rear_d:.4} | WheelGeometry 前 {:.4} 后 {:.4} | body={}",
-            geo.front.radius_m * 2.0,
-            geo.rear.radius_m * 2.0,
-            split.body.len()
-        );
         assert!(
             (front_d - geo.front.radius_m * 2.0).abs() < 0.005,
-            "{id} 前轴直径不一致"
+            "{id} 前轴直径不一致: split={front_d:.4} geo={:.4}",
+            geo.front.radius_m * 2.0
         );
         assert!(
             (rear_d - geo.rear.radius_m * 2.0).abs() < 0.005,
-            "{id} 后轴直径不一致"
+            "{id} 后轴直径不一致: split={rear_d:.4} geo={:.4}",
+            geo.rear.radius_m * 2.0
+        );
+    }
+
+    // 后轮更大的代表车型：前后轴必须按 parts.json 的 +Z/-Z 归属，不能反转。
+    for id in ["60gp", "spri", "goka", "for1"] {
+        let geo = root.wheel_geometry(id).expect(id).expect(id);
+        assert!(
+            geo.front.radius_m < geo.rear.radius_m,
+            "{id} 实际后轮更大，但 WheelGeometry 判成了前>=后"
         );
     }
 }

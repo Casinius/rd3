@@ -138,7 +138,7 @@ impl TireClass {
     /// * 拉力块状花纹 0.85-0.90、越野大胎 0.80-0.87
     /// * 卡丁小胎 0.94-0.97（胎压高、接地印迹接近方形）
     ///
-    /// 这里取每类的中间值；`prototypes.json` 的 `tire.lat_mu_scale`
+    /// 这里取每类的中间值；`vehicles.toml` 的 `tire.lat_mu_scale`
     /// 可以逐车覆盖。
     ///
     /// # 标定依据

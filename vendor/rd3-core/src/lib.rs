@@ -17,6 +17,7 @@ pub mod sim;
 pub mod telemetry;
 pub mod tire_profile;
 pub mod tuning;
+pub mod vehicle_config;
 
 pub use assets::{
     AssetError, AssetRoot, AxleGeometry, CarData, CollisionMesh, EngineCurve, Mech, MechFile,
@@ -26,4 +27,6 @@ pub use assets::{
 pub use geom::{Bvh, Hit};
 pub use sim::{SurfaceProbe, SurfaceProps, Vehicle, VehicleInput, VehicleState, WheelState};
 pub use tire_profile::{TireClass, TireProfile, TireSource, build_profile};
-pub use tuning::{AxleTuning, CarClass, CarTuning, FieldSource, Provenance, derive};
+pub use tuning::{
+    AxleTopology, AxleTuning, CarClass, CarTuning, FieldSource, Provenance, SpringKind, derive,
+};
