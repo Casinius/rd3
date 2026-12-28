@@ -35,6 +35,8 @@ pub mod relaxation;
 pub mod rotation;
 pub mod rubber;
 pub mod sls;
+pub mod interface;
+pub mod point;
 pub mod tread;
 pub mod types;
 
