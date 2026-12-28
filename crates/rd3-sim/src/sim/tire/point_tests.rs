@@ -37,6 +37,30 @@ fn fade(law: PointLaw, velocity: Vec2) -> f32 {
 }
 
 #[test]
+fn nanosecond_between_edges_stays_on_the_sliding_branch() {
+    let law = PointLaw {
+        k: Vec2::new(12399354., 11186947.),
+        mu: Vec2::new(1.4117032, 1.3141812),
+        dynamic_ratio: 0.83,
+        bias: 0.0062832725,
+        vc: 2.,
+    };
+    let old = PointState {
+        u: Vec2::new(0.007666044, -5.298857e-5),
+        velocity: Vec2::new(0.6700149, -0.0013250526),
+    };
+    let step = law
+        .step(
+            old,
+            Vec2::new(3.2537542e-10, -2.5551462e-12),
+            1.2516976e-9,
+            67802.57,
+        )
+        .unwrap();
+    assert!(step.heat >= 0. && step.state.velocity.length() < 1.);
+}
+
+#[test]
 fn root_on_subdivision_boundary() {
     // A reversal sample at high angular resolution: lambda ≈ 1/3, i.e. t ≈ 1/4.
     let law = PointLaw {

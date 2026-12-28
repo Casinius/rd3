@@ -3,6 +3,8 @@ use crate::tire_profile::{TireClass, TireProvenance, TireSource};
 
 #[path = "bench.rs"]
 mod bench;
+#[path = "transport_tests.rs"]
+mod transport;
 
 const FZ: f32 = 3500.0;
 

@@ -154,14 +154,15 @@ impl PointLaw {
         );
         let mu =
             Vec2::new(1.0, f.lat_mu_with_camber(camber)) * (f.mu_for_load(fz) * surface_thermal);
-        // 暂借该类别的纵向深滑平台，保持椭圆轴比；vc 待台架标定。
+        // 暂借该类别的纵向深滑平台，保持椭圆轴比。8 m/s 是 20 m/s
+        // 名义工况峰值的迁移标定值，不是实测胶料参数。
         let dynamic_ratio = f.fade_long(4.0);
         let bias = -f.camber_thrust_coeff() * camber;
         Self {
             k: slope / (2.0 * a * a * width),
             mu,
             dynamic_ratio,
-            vc: 2.0,
+            vc: 8.0,
             bias: bias.signum() * bias.abs().min(mu.y * dynamic_ratio),
         }
     }

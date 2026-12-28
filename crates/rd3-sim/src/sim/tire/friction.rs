@@ -397,7 +397,10 @@ impl Equation {
         } else {
             (lo + hi) * 0.5
         };
-        for i in 0..32 {
+        // Sub-nanosecond intervals can occur between nearly coincident edges.
+        // The continued sliding root then has λ ~ h (often < 1e-7). Reserve
+        // enough bisections to resolve its relative error, not just its magnitude.
+        for i in 0..56 {
             *iterations += 1;
             let (value, slope) = self.evaluate(x);
             if value.abs() <= 1.5e-6 && x > 0.0 {
@@ -470,7 +473,7 @@ impl Equation {
         if changes == 1 {
             return visit(lo / (1.0 - lo), hi / (1.0 - hi));
         }
-        if depth == 22 {
+        if depth == 48 {
             return Err(());
         }
         let mut left = [0.0; 9];
