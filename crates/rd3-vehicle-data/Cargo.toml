@@ -1,0 +1,15 @@
+[package]
+name = "rd3-vehicle-data"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RD3 vehicle data layer: asset manifests, geometry, tuning, tire profiles and resolved vehicle specs."
+
+[dependencies]
+rd3-sim = { path = "../rd3-sim" }
+glam.workspace = true
+parry3d = "0.31.1"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true

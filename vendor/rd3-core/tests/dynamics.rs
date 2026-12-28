@@ -43,7 +43,7 @@ fn ground() -> FlatGround {
 }
 
 fn spawn() -> Vehicle {
-    let mut v = Vehicle::new(&car());
+    let mut v = rd3_core::support::vehicle(&car());
     v.place(Vec3::new(0.0, 1.2, 0.0), 0.0);
     v
 }

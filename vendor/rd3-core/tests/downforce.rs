@@ -29,7 +29,7 @@ fn aero_car(mass_kg: f32, front_df: f32, rear_df: f32) -> CarData {
 #[test]
 fn formula_and_gt_downforce_reach_class_reference_at_80ms() {
     // 质量 600 kg → 低于 700 kg，classify 为 Formula（参考上限 3.0× 自重）。
-    let f = CarParams::from_car(&aero_car(600.0, 500_000.0, 500_000.0));
+    let f = rd3_core::support::params_from_car(&aero_car(600.0, 500_000.0, 500_000.0));
     let fw = f.mass_kg * 9.81;
     let at80 = f.downforce_total_n(80.0);
     println!(
@@ -57,7 +57,7 @@ fn formula_and_gt_downforce_reach_class_reference_at_80ms() {
     );
 
     // 质量 1200 kg，车身比例非 open race ⇒ GT（参考上限 1.5× 自重）。
-    let g = CarParams::from_car(&aero_car(1200.0, 500_000.0, 500_000.0));
+    let g = rd3_core::support::params_from_car(&aero_car(1200.0, 500_000.0, 500_000.0));
     assert_eq!(g.mass_kg, 1200.0);
     let gw = g.mass_kg * 9.81;
     let g80 = g.downforce_total_n(80.0);
@@ -84,7 +84,7 @@ fn formula_and_gt_downforce_reach_class_reference_at_80ms() {
 
 #[test]
 fn downforce_guards_non_finite_speed() {
-    let p = CarParams::from_car(&aero_car(600.0, 10_000.0, 10_000.0));
+    let p = rd3_core::support::params_from_car(&aero_car(600.0, 10_000.0, 10_000.0));
     assert_eq!(p.downforce_total_n(f32::NAN), 0.0);
     assert_eq!(p.downforce_total_n(f32::INFINITY), 0.0);
     assert_eq!(p.downforce_total_n(-5.0), 0.0);

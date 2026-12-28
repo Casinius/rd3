@@ -1,5 +1,5 @@
 // Read-only constructor audit. Does not run a driving simulation or change tuning.
-use rd3_core::{assets::AssetRoot, sim::CarParams};
+use rd3_core::assets::AssetRoot;
 use serde_json::json;
 fn main() {
     let root = AssetRoot::new(std::env::args().nth(1).expect("asset root"));
@@ -11,7 +11,7 @@ fn main() {
         let dims = root.body_dims(&id).expect("body dimensions");
         let z = root.axle_z_positions(&id).expect("axle positions");
         let t = rd3_core::tuning::derive_with_body(&car, wheel, dims.map(|x|x.0), z, dims);
-        let p = CarParams::from_car_full(&car, wheel, dims.map(|x|x.0), z, dims);
+        let p = rd3_core::support::resolve_vehicle_spec(&car, wheel, dims.map(|x|x.0), z, dims);
         let axles: Vec<_> = p.axles.iter().map(|a| {
             let q = a.static_sag_m; let mr = a.motion_ratio;
             let main = |d:f32| mr*a.spring.force_n(d*mr,0.0);
@@ -24,8 +24,8 @@ fn main() {
                 "rebound_low_n_s_m":a.rebound.low,"rebound_high_n_s_m":a.rebound.high,
                 "rebound_knee_m_s":a.rebound.knee_mps,
                 "q_limits_m":[-a.droop.limit_m,a.bump.limit_m],"actual_limits_m":a.limits(),
-                "bump_from_static_m":a.bump.limit_m-q,"droop_from_static_m":a.droop.limit_m+q,
-                "tire_rate_n_m":a.tire_rate,"static_camber_rad":a.linkage.camber})
+                "bump_from_static_m":a.bump.limit_m,"droop_from_static_m":a.droop.limit_m,
+                "tire_rate_n_m":a.tire_rate,"static_camber_rad":a.static_camber()})
         }).collect();
         let (fl,fr) = p.front_wheel_steer(1.0);
         rows.push(json!({"car_id":id,"geometry_body_halfwidth_length_height_m":dims,

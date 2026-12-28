@@ -1,8 +1,8 @@
 # 逐车车辆与悬挂配置（`data/vehicles.toml`）
 
-`vendor/rd3-core/data/vehicles.toml` 是逐车配置的唯一运行时入口，
+`crates/rd3-vehicle-data/data/vehicles.toml` 是逐车配置的唯一运行时入口，
 统一承载原型身份/动力/轮胎（原 `data/prototypes.json`）、量产尺寸/质量（原 `tuning.rs::stock_axles`/`stock_mass`）与悬挂组件覆盖（原 `data/suspension.toml`）。
-由 `vendor/rd3-core/src/vehicle_config.rs` 用 `include_str!` 内嵌并在首次访问时解析
+由 `crates/rd3-vehicle-data/src/vehicle_config.rs` 用 `include_str!` 内嵌并在首次访问时解析
 （编译期即把文件打进二进制，不依赖运行目录下的文件系统）。
 
 优先级：
@@ -27,14 +27,45 @@
 | `camber_gain_per_m` | rad/m | 外倾增益（正压缩方向补偿） |
 | `roll_center_m` | m | 侧倾中心高度 |
 | `bump_steer_per_m` | rad/m | 压缩转向 |
-| `motion_ratio` | 无量纲 | 轮心位移 / 弹簧位移 |
-| `bump_travel_m` | m | 静平衡起的压缩行程 |
-| `droop_travel_m` | m | 静平衡起的回弹行程 |
+| `motion_ratio` | 无量纲 | 轮心位移 / 弹簧位移（Linearized 兼容标定；Hardpoint 由几何表实时给出） |
+| `bump_travel_m` | m | 相对静平衡的压缩行程（同时是 Hardpoint 表格压缩端点） |
+| `droop_travel_m` | m | 相对静平衡的回弹行程（同时是 Hardpoint 表格回弹端点） |
 | `tire_deflection_m` | m | 静载轮胎垂直挠度，决定 `tire_rate = m·g / deflection` |
+| `suspension_tier` | 枚举 | `linearized`（默认）/ `hardpoint` / `rigid`；Hardpoint 必须同时给出匹配的拓扑与硬点几何 |
+| `hardpoint` | 表 | 右轮设计位硬点几何（`kind` = `double_wishbone` / `macpherson`；坐标约定 `+X` 外、`+Y` 上、`+Z` 前，原点在设计轮心高度，地面在 `y - tire_radius`） |
 
 所有字段都是可选的；只覆盖显式写出的字段，其余仍用类别先验。
 注意 `topology` 还会影响外倾增益先验：若同时写 `topology` 和 `camber_gain_per_m`，
 两者都生效（显式 `camber_gain_per_m` 最后写入）。
+
+### tier / topology 允许矩阵
+
+| tier \ topology | `macpherson` | `double_wishbone` | `multi_link` | `solid_axle` | `torsion_beam` | `rigid` |
+|---|---|---|---|---|---|---|
+| `linearized` | 允许 | 允许 | 允许 | 允许 | 允许 | 允许（旧刚性语义） |
+| `hardpoint` | 仅匹配 MacPherson kind | 仅匹配 DoubleWishbone kind | 拒绝 | 拒绝 | 拒绝 | 拒绝 |
+| `rigid` | 允许（覆盖拓扑） | 允许 | 允许 | 允许 | 允许 | 允许 |
+
+`hardpoint` 配置校验额外要求：`suspension_tier = "hardpoint"` 时必须有显式
+匹配的 `topology` 和合法 `hardpoint` 几何；硬点 `wheel_center.x` / `tire_radius`
+必须与解析后的半轮距/轮半径一致（容差 2cm 或 3%）；给错 kind 的 `upper_*` /
+`strut_*` 字段、退化几何（零长摆臂轴、球头落在轴上、减振器端点重合、坐标越界）
+都会被明确报错。程序化构造不合法组合时数据层显式降级到 Linearized 并在
+`Axle::degraded_reason` 记录原因，不会静默丢弃。
+
+### 行程/静态下沉约定
+
+* 运动学 `q`（包括硬点表）是**相对静态设计位置**的轮跳；车辆状态
+  `compression_m` 是**相对完全伸展/弹簧零位**的坐标，静平衡在 `static_sag_m`。
+* 物理限位在相对静态坐标下就是 `[-droop_travel, +bump_travel]`；因此
+  `Axle::limits()` 返回 `(static_sag_m - droop, static_sag_m + bump)`。
+  `sag > droop` 时下界为正（弹簧在下止点前仍有压缩），仍落在硬点表有效域内。
+* Hardpoint 弹簧/阻尼标定使用实际硬点运动比：弹簧坐标用减振器长度差
+  `∫mr dq`，静态轮端力 = 静态角载荷，静态轮心刚度匹配 `spring_n_per_m`，
+  阻尼阀系数换算到减振器坐标后在运行时再换算回轮端力。Linearized 保持旧标定数值。
+* 硬点 `HardpointSolver` 若部分采样 Newton 失败会标记 `HardpointStatus::PartialSolve`
+  并把有效行程收窄到连续成功区间；静态失败/非法几何返回显式状态，数据层降级。
+  不产生 NaN 或荒谬侧倾中心/侧视瞬心（近平行与越界几何返回中性 0）。
 
 ## 当前已迁移的条目
 
@@ -71,6 +102,7 @@ topology = "multi_link"
 - 渐进弹簧二次项系数（目前固定 `rate * 2.5`）；
 - `dual_rate` / `helper` / `air` 等弹簧种类（`spring.rs` 已有类型但未暴露）；
 - 第三弹簧（互通弹簧）的存在与刚度比（当前仅 Formula 非刚性轴默认 `0.4k`）；
-- 悬挂硬点、杆长等真实几何（资产中没有可靠数据，仍为参数化轮迹族）。
+- 硬点/杆长等真实几何目前通过 `suspension_tier = "hardpoint"` + `hardpoint` 表逐轴配置；
+  资产本身仍无可靠硬点数据，默认车辆继续使用参数化轮迹族。
 
 这些字段可在后续版本按同样的逐车覆盖机制加入。

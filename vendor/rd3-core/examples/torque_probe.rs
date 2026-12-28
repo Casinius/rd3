@@ -32,7 +32,7 @@ fn main() {
             continue;
         }
         let car = root.car(&entry.car_id).expect("car");
-        let params = CarParams::from_car(&car);
+        let params = rd3_core::support::params_from_car(&car);
         let mut profile = build_profile(&entry.car_id, None);
         if car.curve.is_some() {
             rd3_core::assets::prototype::apply_tire(&mut profile, &entry.car_id);

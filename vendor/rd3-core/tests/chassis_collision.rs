@@ -113,7 +113,7 @@ fn parry_obb_wall_contact_has_horizontal_wall_to_box_normal_and_depth() {
 #[test]
 fn chassis_wall_response_is_deterministic_and_stops_crossing() {
     fn run() -> (Vec3, Vec3) {
-        let mut vehicle = Vehicle::new(&car_data());
+        let mut vehicle = rd3_core::support::vehicle(&car_data());
         vehicle.place(Vec3::new(-1.5, 0.55, 0.0), 0.0);
         vehicle.set_velocity(Vec3::new(12.0, 0.0, 0.0));
         for _ in 0..300 {
@@ -143,8 +143,8 @@ fn chassis_wall_response_is_deterministic_and_stops_crossing() {
 #[test]
 fn overlapping_vehicles_are_separated_without_approach_or_nan() {
     let data = car_data();
-    let mut a = Vehicle::new(&data);
-    let mut b = Vehicle::new(&data);
+    let mut a = rd3_core::support::vehicle(&data);
+    let mut b = rd3_core::support::vehicle(&data);
     a.place(Vec3::new(-0.5, 0.55, 0.0), 0.0);
     b.place(Vec3::new(0.5, 0.55, 0.0), 0.0);
     a.set_velocity(Vec3::X * 4.0);

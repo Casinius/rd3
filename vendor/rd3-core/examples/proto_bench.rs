@@ -2,12 +2,14 @@
 //! `cargo run --release -p rd3-core --example proto_bench -- hc06 [hs2k ...]`
 use glam::Vec3;
 use rd3_core::assets::AssetRoot;
-use rd3_core::sim::{FlatGround, Vehicle, VehicleInput, SUBSTEP_HZ};
+use rd3_core::sim::{FlatGround, SUBSTEP_HZ, Vehicle, VehicleInput};
 
 const DT: f32 = 1.0 / SUBSTEP_HZ;
 
 fn settle(v: &mut Vehicle, g: &FlatGround, steps: usize) {
-    for _ in 0..steps { v.step(g, &VehicleInput::default(), DT); }
+    for _ in 0..steps {
+        v.step(g, &VehicleInput::default(), DT);
+    }
 }
 
 fn spawn(root: &AssetRoot, id: &str) -> Vehicle {
@@ -15,45 +17,74 @@ fn spawn(root: &AssetRoot, id: &str) -> Vehicle {
     let wheel = root.wheel_geometry(id).ok().flatten();
     let dims = root.body_dims(id).ok().flatten();
     let axle_z = root.axle_z_positions(id).ok().flatten();
-    let mut v = Vehicle::with_wheel_and_body(&car, wheel, dims.map(|d| d.0), axle_z, dims);
+    let mut v = rd3_core::support::vehicle_with_wheel_and_body(
+        &car,
+        wheel,
+        dims.map(|d| d.0),
+        axle_z,
+        dims,
+    );
     v.place(Vec3::new(0.0, 1.2, 0.0), 0.0);
     v
 }
 
 fn main() {
     let root = AssetRoot::from_env();
-    let g = FlatGround { height: 0.0, surface: 0 };
+    let g = FlatGround {
+        height: 0.0,
+        surface: 0,
+    };
     let ids: Vec<String> = std::env::args().skip(1).collect();
-    let ids = if ids.is_empty() { vec!["hc06".into()] } else { ids };
-    println!("{:<6} {:>8} {:>10} {:>10} {:>8}", "car", "0-100s", "brake100m", "top_kmh", "maxg_lat");
+    let ids = if ids.is_empty() {
+        vec!["hc06".into()]
+    } else {
+        ids
+    };
+    println!(
+        "{:<6} {:>8} {:>10} {:>10} {:>8}",
+        "car", "0-100s", "brake100m", "top_kmh", "maxg_lat"
+    );
     for id in &ids {
         let mut v = spawn(&root, id);
         settle(&mut v, &g, 1500);
-        let full = VehicleInput { throttle: 1.0, ..Default::default() };
+        let full = VehicleInput {
+            throttle: 1.0,
+            ..Default::default()
+        };
         // 0-100
         let mut t = 0.0f32;
         while t < 30.0 {
-            v.step(&g, &full, DT); t += DT;
-            if v.state().speed_mps * 3.6 >= 100.0 { break; }
+            v.step(&g, &full, DT);
+            t += DT;
+            if v.state().speed_mps * 3.6 >= 100.0 {
+                break;
+            }
         }
         let t0100 = t;
         // top speed: keep full throttle up to 40 s total
         let mut top = v.state().speed_mps;
         let mut t2 = 0.0f32;
         while t2 < 40.0 {
-            v.step(&g, &full, DT); t2 += DT;
+            v.step(&g, &full, DT);
+            t2 += DT;
             top = top.max(v.state().speed_mps);
         }
         // braking from 100 km/h
         let brake_dist = {
             let mut v2 = spawn(&root, id);
             settle(&mut v2, &g, 1500);
-            while v2.state().speed_mps * 3.6 < 100.0 { v2.step(&g, &full, DT); }
+            while v2.state().speed_mps * 3.6 < 100.0 {
+                v2.step(&g, &full, DT);
+            }
             let start = v2.state().position;
-            let brake = VehicleInput { brake: 1.0, ..Default::default() };
+            let brake = VehicleInput {
+                brake: 1.0,
+                ..Default::default()
+            };
             let mut guard = 0;
             while v2.state().speed_mps > 0.5 && guard < 60000 {
-                v2.step(&g, &brake, DT); guard += 1;
+                v2.step(&g, &brake, DT);
+                guard += 1;
             }
             (v2.state().position - start).length()
         };
@@ -67,7 +98,9 @@ fn main() {
         const TARGET_MPS: f32 = 22.2; // 80 km/h
         let mut v4 = spawn(&root, id);
         settle(&mut v4, &g, 1500);
-        while v4.state().speed_mps < TARGET_MPS { v4.step(&g, &full, DT); }
+        while v4.state().speed_mps < TARGET_MPS {
+            v4.step(&g, &full, DT);
+        }
         let mut max_g = 0.0f32;
         let mut steer = 0.0f32;
         let mut prev_v = v4.state().velocity;
@@ -107,6 +140,13 @@ fn main() {
                 max_g = max_g.max(g_lat);
             }
         }
-        println!("{:<6} {:>8.2} {:>10.1} {:>10.1} {:>8.2}", id, t0100, brake_dist, top*3.6, max_g);
+        println!(
+            "{:<6} {:>8.2} {:>10.1} {:>10.1} {:>8.2}",
+            id,
+            t0100,
+            brake_dist,
+            top * 3.6,
+            max_g
+        );
     }
 }

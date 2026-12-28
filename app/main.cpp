@@ -25,6 +25,7 @@
 #include <Urho3D/Resource/JSONFile.h>
 #include <Urho3D/Resource/JSONValue.h>
 #include <Urho3D/Resource/ResourceCache.h>
+#include <Urho3D/Scene/PrefabReference.h>
 #include <Urho3D/Scene/PrefabResource.h>
 #include <Urho3D/Scene/Scene.h>
 #include <Urho3D/UI/Button.h>
@@ -64,20 +65,34 @@ struct CarVisual
     float bodyDrop{};
     std::array<Node*, 4> wheels{};
     std::array<Vector3, 4> centers{};
+    // Pack direct-node mode drives the original WHEEL_* nodes with world transforms.
+    bool worldDrive{};
 
     void Apply(const Rd3Snapshot& state) const
     {
         const Vector3 position(state.position[0], state.position[1], state.position[2]);
         const Quaternion rotation(state.rotation[3], state.rotation[0], state.rotation[1], state.rotation[2]);
-        root->SetPosition(position - (rotation * Vector3::UP) * bodyDrop);
+        const Vector3 rootPosition = position - (rotation * Vector3::UP) * bodyDrop;
+        root->SetPosition(rootPosition);
         root->SetRotation(rotation);
         constexpr float radiansToDegrees = 57.2957795131f;
         for (unsigned i = 0; i < wheels.size(); ++i)
         {
-            wheels[i]->SetPosition(centers[i] + Vector3::UP * state.wheel_compression[i]);
             const Quaternion steering(state.wheel_steer[i] * radiansToDegrees, Vector3::UP);
             const Quaternion spin(state.wheel_spin[i] * radiansToDegrees, Vector3::RIGHT);
-            wheels[i]->SetRotation(steering * spin);
+            const Quaternion wheelRotation = steering * spin;
+            if (worldDrive)
+            {
+                const Vector3 wheelPosition = rootPosition + rotation *
+                    (centers[i] + Vector3::UP * state.wheel_compression[i]);
+                wheels[i]->SetWorldPosition(wheelPosition);
+                wheels[i]->SetWorldRotation(rotation * wheelRotation);
+            }
+            else
+            {
+                wheels[i]->SetPosition(centers[i] + Vector3::UP * state.wheel_compression[i]);
+                wheels[i]->SetRotation(wheelRotation);
+            }
         }
     }
 };
@@ -134,7 +149,7 @@ public:
         const char* root = std::getenv("RD3_ASSETS");
         if (!root || !*root)
         {
-            ErrorExit("RD3_ASSETS must point to the baked/ directory");
+            ErrorExit("RD3_ASSETS must point to an asset pack directory or the legacy baked/ directory");
             return;
         }
         if (rd3_abi_version() != 1 || rd3_snapshot_size() != sizeof(Rd3Snapshot) ||
@@ -144,30 +159,77 @@ public:
             ErrorExit("RD3 bridge ABI mismatch; rebuild bridge and application together");
             return;
         }
-        std::error_code assetPathError;
-        const auto canonicalAssetRoot = std::filesystem::canonical(root, assetPathError);
-        if (assetPathError)
+        std::vector<std::filesystem::path> packRoots;
+        std::string assetList;
+        for (const std::string& part : SplitAssetList(root))
         {
-            ErrorExit(ea::string("Could not resolve RD3 simulation asset root: ") + root);
+            if (part.empty())
+            {
+                ErrorExit("RD3_ASSETS contains an empty asset root");
+                return;
+            }
+            std::error_code assetPathError;
+            const auto canonicalRoot = std::filesystem::canonical(part, assetPathError);
+            if (assetPathError)
+            {
+                ErrorExit(ea::string("Could not resolve RD3 simulation asset root: ") + part.c_str());
+                return;
+            }
+            packRoots.push_back(canonicalRoot);
+            if (!assetList.empty())
+                assetList += PackListSeparator();
+            assetList += canonicalRoot.string();
+        }
+        if (packRoots.empty())
+        {
+            ErrorExit("RD3_ASSETS is empty");
             return;
         }
-        assetRoot_ = canonicalAssetRoot.string();
+        std::error_code packError;
+        bool isAssetPack = true;
+        for (const auto& packRoot : packRoots)
+        {
+            if (!std::filesystem::is_regular_file(packRoot / "pack.toml", packError))
+            {
+                isAssetPack = false;
+                break;
+            }
+        }
+        if (packRoots.size() > 1 && !isAssetPack)
+        {
+            ErrorExit("When RD3_ASSETS lists multiple roots, each root must be an asset pack");
+            return;
+        }
+        assetRoot_ = assetList;
+        trackId_ = isAssetPack ? PACK_TRACK_ID : TRACK_ID;
         raceMode_ = EnvFlag("RD3_RACE");
 
         scene_ = new Scene(context_);
         scene_->CreateComponent<Octree>();
         SetupLighting();
 
-        std::filesystem::path renderRoot = root;
+        std::filesystem::path renderRoot;
         if (const char* overrideRoot = std::getenv("RD3_RENDER_ASSETS"))
             renderRoot = overrideRoot;
+        else if (isAssetPack)
+        {
+            // Packs carry simulation data only; visual manifests and GLBs live
+            // in the decompiled tree next to the repository's packs/ directory.
+            const auto fallback = packRoots.front().parent_path().parent_path() /
+                "assets/rd3/decompiled";
+            std::error_code fallbackError;
+            if (!std::filesystem::is_directory(fallback, fallbackError))
+            {
+                ErrorExit("Could not locate the decompiled visual tree next to the asset pack; set RD3_RENDER_ASSETS");
+                return;
+            }
+            renderRoot = fallback;
+        }
         else
         {
-            // Normalize first: a trailing slash makes filename() empty, which
-            // would silently keep the baked tree and fail later on KTX2 GLBs.
-            std::filesystem::path assetPath = std::filesystem::path(root).lexically_normal();
-            if (assetPath.filename() == "baked")
-                renderRoot = assetPath.parent_path() / "decompiled";
+            renderRoot = packRoots.front();
+            if (renderRoot.filename() == "baked")
+                renderRoot = renderRoot.parent_path() / "decompiled";
         }
         std::error_code pathError;
         renderRoot = std::filesystem::canonical(renderRoot, pathError);
@@ -175,6 +237,17 @@ public:
         {
             ErrorExit(ea::string("Could not resolve render asset root: ") + renderRoot.string().c_str());
             return;
+        }
+        if (isAssetPack)
+        {
+            for (const auto& packRoot : packRoots)
+            {
+                if (renderRoot == packRoot)
+                {
+                    ErrorExit("RD3_RENDER_ASSETS must point to the decompiled visual tree when RD3_ASSETS is an asset pack");
+                    return;
+                }
+            }
         }
         renderRoot_ = renderRoot;
         if (!LoadCarCatalog(renderRoot))
@@ -185,7 +258,7 @@ public:
             auto found = std::find(availableCars_.begin(), availableCars_.end(), id);
             if (found == availableCars_.end())
             {
-                ErrorExit(ea::string("RD3_CAR is not present in render manifest: ") + requested);
+                ErrorExit(ea::string("RD3_CAR is not present in the available car catalog: ") + requested);
                 return;
             }
             selectedCarId_ = id;
@@ -193,12 +266,13 @@ public:
         }
         std::vector<std::filesystem::path> trackChunks;
         std::filesystem::path carModel;
-        if (!ValidateAssetPair(canonicalAssetRoot, renderRoot, TRACK_ID, selectedCarId_.c_str()) ||
+        bool carModelFromPack = false;
+        if (!ValidateAssetPair(assetRoot_, renderRoot, trackId_.c_str(), selectedCarId_.c_str()) ||
             !ResolveTrackChunks(renderRoot, TRACK_ID, trackChunks) ||
-            !ResolveCarModel(renderRoot, selectedCarId_.c_str(), carModel))
+            !ResolveCarModel(renderRoot, selectedCarId_.c_str(), carModel, carModelFromPack))
             return;
         if (!ImportTrackChunks(renderRoot, trackChunks) ||
-            !ImportCar(carModel, selectedCarId_.c_str(), cars_.back()))
+            !ImportCar(carModel, selectedCarId_.c_str(), carModelFromPack, cars_.back()))
             return;
         carSlotIds_[RD3_RACE_CARS - 1] = selectedCarId_;
 
@@ -220,7 +294,48 @@ public:
 
 private:
     static constexpr const char* TRACK_ID = "don1/rai";
+    static constexpr const char* PACK_TRACK_ID = "don1_rai";
     static constexpr const char* DEFAULT_CAR_ID = "45gt";
+
+    static char PackListSeparator()
+    {
+        return std::filesystem::path::preferred_separator == '\\' ? ';' : ':';
+    }
+
+    static std::vector<std::string> SplitAssetList(std::string_view spec)
+    {
+        const char separator = PackListSeparator();
+        std::vector<std::string> parts;
+        size_t begin = 0;
+        while (true)
+        {
+            const size_t end = spec.find(separator, begin);
+            if (end == std::string_view::npos)
+            {
+                parts.emplace_back(spec.substr(begin));
+                break;
+            }
+            parts.emplace_back(spec.substr(begin, end - begin));
+            begin = end + 1;
+        }
+        return parts;
+    }
+
+    static bool IsPackSpec(const std::string& spec)
+    {
+        const auto parts = SplitAssetList(spec);
+        if (parts.empty())
+            return false;
+        for (const std::string& part : parts)
+        {
+            if (part.empty())
+                return false;
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(std::filesystem::path(part) / "pack.toml", ec))
+                return false;
+        }
+        return true;
+    }
 
     bool ResetSession()
     {
@@ -239,7 +354,7 @@ private:
         hudPanel_->SetSize(560, raceMode_ ? 164 : 46);
         if (raceMode_)
         {
-            race_.reset(rd3_race_create_for_car(assetRoot_.c_str(), TRACK_ID, 3, selectedCarId_.c_str()));
+            race_.reset(rd3_race_create_for_car(assetRoot_.c_str(), trackId_.c_str(), 3, selectedCarId_.c_str()));
             Rd3RaceSnapshot initial{};
             if (!race_ || rd3_race_snapshot(race_.get(), &initial) != 0)
             {
@@ -267,7 +382,7 @@ private:
         if (!EnsureCarVisual(RD3_RACE_CARS - 1, selectedCarId_.c_str()))
             return false;
         cars_.back().root->SetEnabledRecursive(true);
-        session_.reset(rd3_create(assetRoot_.c_str(), TRACK_ID, selectedCarId_.c_str()));
+        session_.reset(rd3_create(assetRoot_.c_str(), trackId_.c_str(), selectedCarId_.c_str()));
         Rd3Snapshot initial{};
         if (!session_ || rd3_snapshot(session_.get(), &initial) != 0)
         {
@@ -292,8 +407,10 @@ private:
             carSlotIds_[slot].clear();
         }
         std::filesystem::path model;
-        if (!ValidateAssetPair(assetRoot_, renderRoot_, TRACK_ID, carId) ||
-            !ResolveCarModel(renderRoot_, carId, model) || !ImportCar(model, carId, cars_[slot]))
+        bool modelFromPack = false;
+        if (!ValidateAssetPair(assetRoot_, renderRoot_, trackId_.c_str(), carId) ||
+            !ResolveCarModel(renderRoot_, carId, model, modelFromPack) ||
+            !ImportCar(model, carId, modelFromPack, cars_[slot]))
         {
             if (cars_[slot].root)
             {
@@ -315,6 +432,7 @@ private:
             return false;
         if (!root.Get("cars").IsArray())
             return AssetErrorExit("Root manifest has no car list");
+        std::vector<std::string> renderCars;
         for (const JSONValue& car : root.Get("cars").GetArray())
         {
             if (!car.IsObject())
@@ -333,12 +451,63 @@ private:
             if (!std::filesystem::is_regular_file(modelPath, existsEc) ||
                 !IsPathWithinRoot(renderRoot, modelPath))
                 continue;
-            availableCars_.push_back(id.c_str());
+            renderCars.emplace_back(id.c_str());
         }
-        std::sort(availableCars_.begin(), availableCars_.end());
-        availableCars_.erase(std::unique(availableCars_.begin(), availableCars_.end()), availableCars_.end());
+        std::sort(renderCars.begin(), renderCars.end());
+        renderCars.erase(std::unique(renderCars.begin(), renderCars.end()), renderCars.end());
+
+        std::vector<std::string> catalog;
+        if (IsPackSpec(assetRoot_))
+        {
+            std::vector<char> idsBuffer(65536);
+            const int32_t written = rd3_pack_car_ids(assetRoot_.c_str(),
+                idsBuffer.data(), idsBuffer.size());
+            if (written < 0)
+                return AssetErrorExit(ea::string("Could not list cars in simulation asset pack: ") + rd3_last_error());
+            std::vector<std::string> packIds;
+            const std::string idsText(idsBuffer.data(), static_cast<size_t>(written));
+            size_t begin = 0;
+            while (begin < idsText.size())
+            {
+                const size_t end = idsText.find('\n', begin);
+                const std::string id = idsText.substr(begin,
+                    end == std::string::npos ? std::string::npos : end - begin);
+                if (!id.empty())
+                    packIds.push_back(id);
+                if (end == std::string::npos)
+                    break;
+                begin = end + 1;
+            }
+            for (const std::string& id : packIds)
+            {
+                // A pack car may use either a pack-provided model.glb or a
+                // legacy decompiled model from the render manifest.
+                if (std::binary_search(renderCars.begin(), renderCars.end(), id))
+                {
+                    catalog.push_back(id);
+                    continue;
+                }
+                std::vector<char> modelBuffer(8192);
+                const int32_t resolved = rd3_pack_car_model(assetRoot_.c_str(), id.c_str(),
+                    modelBuffer.data(), modelBuffer.size());
+                if (resolved < 0)
+                    return AssetErrorExit(ea::string("Could not resolve pack car model for ") +
+                        id.c_str() + ": " + rd3_last_error());
+                if (resolved != 1)
+                    continue;
+                std::error_code existsEc;
+                if (!std::filesystem::is_regular_file(std::filesystem::path(modelBuffer.data()), existsEc))
+                    continue;
+                catalog.push_back(id);
+            }
+        }
+        else
+            catalog = renderCars;
+        std::sort(catalog.begin(), catalog.end());
+        catalog.erase(std::unique(catalog.begin(), catalog.end()), catalog.end());
+        availableCars_ = std::move(catalog);
         if (availableCars_.empty())
-            return AssetErrorExit("No selectable car models found in render manifest");
+            return AssetErrorExit("No selectable car models found in the pack/render catalogs");
         selectedCarId_ = DEFAULT_CAR_ID;
         auto selected = std::find(availableCars_.begin(), availableCars_.end(), selectedCarId_);
         if (selected == availableCars_.end())
@@ -347,7 +516,7 @@ private:
             selected = availableCars_.begin();
         }
         selectedCarIndex_ = static_cast<size_t>(std::distance(availableCars_.begin(), selected));
-        URHO3D_LOGINFO("Loaded {} selectable car models from manifest", availableCars_.size());
+        URHO3D_LOGINFO("Loaded {} selectable car models", availableCars_.size());
         return true;
     }
 
@@ -859,9 +1028,21 @@ private:
         cameraInitialized_ = true;
     }
 
-    bool ValidateAssetPair(const std::filesystem::path& simulationRoot,
+    bool ValidateAssetPair(const std::string& simulationSpec,
         const std::filesystem::path& renderRoot, const ea::string& trackKey, const ea::string& carId)
     {
+        if (IsPackSpec(simulationSpec))
+        {
+            const int32_t contained = rd3_pack_has(simulationSpec.c_str(),
+                trackKey.c_str(), carId.c_str());
+            if (contained < 0)
+                return AssetErrorExit(ea::string("Could not inspect simulation asset pack: ") + rd3_last_error());
+            if (contained != 1)
+                return AssetErrorExit(ea::string("Asset pack does not declare the selected track or car: ") +
+                    trackKey + " / " + carId);
+            return true;
+        }
+        const std::filesystem::path simulationRoot(simulationSpec);
         JSONValue simulationCatalog;
         JSONValue renderCatalog;
         if (!ReadJson(simulationRoot / "manifest.json", simulationCatalog) ||
@@ -994,8 +1175,29 @@ private:
     }
 
     bool ResolveCarModel(const std::filesystem::path& renderRoot, const ea::string& carId,
-        std::filesystem::path& result)
+        std::filesystem::path& result, bool& fromPack)
     {
+        fromPack = false;
+        if (IsPackSpec(assetRoot_))
+        {
+            std::vector<char> modelBuffer(8192);
+            const int32_t resolved = rd3_pack_car_model(assetRoot_.c_str(), carId.c_str(),
+                modelBuffer.data(), modelBuffer.size());
+            if (resolved < 0)
+                return AssetErrorExit(ea::string("Could not resolve pack car model: ") + rd3_last_error());
+            if (resolved == 1)
+            {
+                result = std::filesystem::path(modelBuffer.data());
+                std::error_code existsEc;
+                if (!std::filesystem::is_regular_file(result, existsEc))
+                    return AssetErrorExit(ea::string("Pack car model is missing or not a file: ") +
+                        result.string().c_str());
+                fromPack = true;
+                URHO3D_LOGINFO("Resolved car {} model {} from simulation asset pack",
+                    carId.c_str(), result.string().c_str());
+                return true;
+            }
+        }
         JSONValue root;
         if (!ReadJson(renderRoot / "manifest.json", root))
             return false;
@@ -1540,9 +1742,124 @@ private:
         return true;
     }
 
-    bool ImportCar(const std::filesystem::path& carFile, const ea::string& carId,
+    static Node* InstantiateCarPrefab(PrefabResource* prefab, Node* parent)
+    {
+        // ResetSession toggles the whole subtree. A live PrefabReference would
+        // destroy and re-create its children, invalidating CarVisual::wheels
+        // and undoing the legacy mesh split. Keep the imported nodes instead.
+        Node* instance = prefab->InstantiateReference(parent);
+        instance->GetComponent<PrefabReference>()->InlineConservative();
+        return instance;
+    }
+
+    static Node* FindNodeByName(Node* node, const ea::string& name)
+    {
+        if (!node)
+            return nullptr;
+        if (node->GetName() == name)
+            return node;
+        for (unsigned i = 0; i < node->GetNumChildren(); ++i)
+        {
+            if (Node* found = FindNodeByName(node->GetChild(i), name))
+                return found;
+        }
+        return nullptr;
+    }
+
+    bool ImportPackCar(const std::filesystem::path& carFile, const ea::string& carId,
         CarVisual& car)
     {
+        GLTFImporterSettings settings;
+        settings.assetName_ = carId.c_str();
+        settings.mirrorX_ = false;
+        settings.gpuResources_ = true;
+        settings.cleanupRootNodes_ = false;
+        auto importer = MakeShared<GLTFImporter>(context_, settings);
+        const ea::string prefix = ea::string("Car/") + carId + "/";
+        if (!importer->LoadFile(carFile.string().c_str()) || !importer->Process("", prefix, nullptr))
+        {
+            return AssetErrorExit(ea::string("Could not import pack car model: ") +
+                carFile.string().c_str());
+        }
+        auto* prefab = GetSubsystem<ResourceCache>()->GetResource<PrefabResource>(prefix + "Prefab.prefab");
+        if (!prefab)
+            return AssetErrorExit("Pack car importer did not provide the selected car prefab");
+
+        car.root = scene_->CreateChild(carId);
+        Node* visualRoot = car.root->CreateChild("VisualRoot");
+        // glTF is right-handed; the default importer mirrors X into engine
+        // coordinates. Rotate 180 degrees around Y so the car faces +Z, which
+        // also maps WHEEL_LF onto the simulation FL slot (-X, +Z).
+        visualRoot->SetRotation(Quaternion(180.0f, Vector3::UP));
+        InstantiateCarPrefab(prefab, visualRoot);
+
+        // direct: rotate the original AC WHEEL_* nodes (named pivots already exist).
+        // pivot/copy/reparent: insert an empty wrapper and reparent the wheel node,
+        // matching the earlier experimental transform path.
+        const char* wheelModeEnv = std::getenv("RD3_PACK_WHEEL_MODE");
+        const std::string_view wheelMode = wheelModeEnv ? wheelModeEnv : "direct";
+        const bool usePivotWheelDrive = wheelMode == "pivot" || wheelMode == "copy" ||
+            wheelMode == "wrapper" || wheelMode == "reparent";
+        car.worldDrive = !usePivotWheelDrive;
+
+        static const char* wheelNames[4] = {"WHEEL_LF", "WHEEL_RF", "WHEEL_LR", "WHEEL_RR"};
+        for (unsigned slot = 0; slot < 4; ++slot)
+        {
+            Node* wheel = FindNodeByName(car.root, ea::string(wheelNames[slot]));
+            if (!wheel)
+            {
+                car.root->Remove();
+                car.root = nullptr;
+                return AssetErrorExit(ea::string("Pack car model is missing wheel node ") +
+                    wheelNames[slot]);
+            }
+            const Vector3 center = wheel->GetWorldTransform().Translation();
+            if (!std::isfinite(center.x_) || !std::isfinite(center.y_) || !std::isfinite(center.z_))
+            {
+                car.root->Remove();
+                car.root = nullptr;
+                return AssetErrorExit(ea::string("Pack car model has a non-finite wheel center for ") +
+                    wheelNames[slot]);
+            }
+            if (usePivotWheelDrive)
+            {
+                Node* pivot = car.root->CreateChild(ea::string("Wheel") + ea::to_string(slot));
+                pivot->SetPosition(center);
+                car.wheels[slot] = pivot;
+                wheel->SetParent(pivot);
+            }
+            else
+            {
+                car.wheels[slot] = wheel;
+            }
+            car.centers[slot] = center;
+        }
+
+        float bodyDrop = 0.0f;
+        if (rd3_pack_car_body_drop(assetRoot_.c_str(), carId.c_str(), &bodyDrop) != 1)
+        {
+            car.root->Remove();
+            car.root = nullptr;
+            return AssetErrorExit(ea::string("Could not read pack car body offset: ") + rd3_last_error());
+        }
+        car.bodyDrop = std::isfinite(bodyDrop) ? bodyDrop : 0.0f;
+        importers_.push_back(importer);
+        URHO3D_LOGINFO("Imported pack car {}: wheel centers FL({:.3f},{:.3f},{:.3f}) "
+            "FR({:.3f},{:.3f},{:.3f}) RL({:.3f},{:.3f},{:.3f}) RR({:.3f},{:.3f},{:.3f}), bodyDrop {:.3f}",
+            carId.c_str(),
+            car.centers[0].x_, car.centers[0].y_, car.centers[0].z_,
+            car.centers[1].x_, car.centers[1].y_, car.centers[1].z_,
+            car.centers[2].x_, car.centers[2].y_, car.centers[2].z_,
+            car.centers[3].x_, car.centers[3].y_, car.centers[3].z_,
+            car.bodyDrop);
+        return true;
+    }
+
+    bool ImportCar(const std::filesystem::path& carFile, const ea::string& carId,
+        bool packModel, CarVisual& car)
+    {
+        if (packModel)
+            return ImportPackCar(carFile, carId, car);
         GLTFImporterSettings settings;
         settings.assetName_ = carId.c_str();
         settings.mirrorX_ = true;
@@ -1557,9 +1874,9 @@ private:
         if (!prefab)
             return AssetErrorExit("Car importer did not provide the selected car prefab");
         Rd3CarModelLayout layout{};
-        if (rd3_car_model_layout(assetRoot_.c_str(), carId.c_str(), &layout) != 0)
+        if (rd3_car_model_layout(renderRoot_.string().c_str(), carId.c_str(), &layout) != 0)
             return AssetErrorExit(ea::string("Could not derive original wheel split for car ") + carId + ": " + rd3_last_error());
-        car.root = prefab->InstantiateReference(scene_);
+        car.root = InstantiateCarPrefab(prefab, scene_);
         ea::vector<Node*> modelNodes;
         car.root->GetChildrenWithComponent<StaticModel>(modelNodes, true);
         if (car.root->GetComponent<StaticModel>())
@@ -1592,6 +1909,7 @@ private:
     std::unique_ptr<Rd3Race, decltype(&rd3_race_destroy)> race_{nullptr, rd3_race_destroy};
     AppState state_{AppState::MainMenu};
     std::string assetRoot_;
+    std::string trackId_{TRACK_ID};
     SharedPtr<Scene> scene_;
     Node* cameraNode_{};
     Camera* camera_{};

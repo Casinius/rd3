@@ -31,7 +31,7 @@ fn run(steps: usize) -> Vec<[f32; 3]> {
         height: 0.0,
         surface: 0,
     };
-    let mut v = Vehicle::new(&test_car());
+    let mut v = rd3_core::support::vehicle(&test_car());
     v.place(Vec3::new(0.0, 1.0, 0.0), 0.0);
     let dt = 1.0 / 1000.0;
     let mut out = Vec::with_capacity(steps);
@@ -60,7 +60,7 @@ fn accelerates_and_stays_on_ground() {
         height: 0.0,
         surface: 0,
     };
-    let mut v = Vehicle::new(&test_car());
+    let mut v = rd3_core::support::vehicle(&test_car());
     v.place(Vec3::new(0.0, 1.0, 0.0), 0.0);
     let dt = 1.0 / 1000.0;
     let input = VehicleInput {
@@ -92,7 +92,7 @@ fn airborne_without_ground_falls() {
             None
         }
     }
-    let mut v = Vehicle::new(&test_car());
+    let mut v = rd3_core::support::vehicle(&test_car());
     v.place(Vec3::new(0.0, 100.0, 0.0), 0.0);
     let dt = 1.0 / 1000.0;
     for _ in 0..1000 {

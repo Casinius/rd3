@@ -1,0 +1,11 @@
+[package]
+name = "rd3-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RD3 leaf simulation: vehicle dynamics, tires, suspension, drivetrain. No assets, no config, no renderer."
+
+[dependencies]
+glam.workspace = true
+parry3d = "0.31.1"
+serde.workspace = true

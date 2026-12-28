@@ -21,7 +21,13 @@ fn main() {
         let wheel = root.wheel_geometry(&e.car_id).ok().flatten();
         let dims = root.body_dims(&e.car_id).ok().flatten();
         let axles = root.axle_z_positions(&e.car_id).ok().flatten();
-        let mut v = Vehicle::with_wheel_and_body(&car, wheel, dims.map(|d| d.0), axles, dims);
+        let mut v = rd3_core::support::vehicle_with_wheel_and_body(
+            &car,
+            wheel,
+            dims.map(|d| d.0),
+            axles,
+            dims,
+        );
         let cg = v.params().cg_height_m;
         v.place(Vec3::Y * cg, 0.0);
         if e.car_id == "gara" || e.car_id == "babu" {

@@ -4,8 +4,8 @@
 
 use glam::Vec3;
 use rd3_core::assets::{CarData, Mech, MechFile};
-use rd3_core::sim::{FlatGround, Vehicle, VehicleInput, SUBSTEP_HZ};
 use rd3_core::sim::thermal::AMBIENT_C;
+use rd3_core::sim::{FlatGround, SUBSTEP_HZ, Vehicle, VehicleInput};
 
 const DT: f32 = 1.0 / SUBSTEP_HZ;
 
@@ -33,11 +33,14 @@ fn car() -> CarData {
 }
 
 fn ground() -> FlatGround {
-    FlatGround { height: 0.0, surface: 0 }
+    FlatGround {
+        height: 0.0,
+        surface: 0,
+    }
 }
 
 fn spawn() -> Vehicle {
-    let mut v = Vehicle::new(&car());
+    let mut v = rd3_core::support::vehicle(&car());
     // 热模型测试与 TC 默认值无关：显式开启 TC，保持原先的驱动滑移/车速工况。
     v.set_traction_control(true);
     v.place(Vec3::new(0.0, 1.2, 0.0), 0.0);
@@ -69,7 +72,10 @@ fn slip_heats_tires_and_raises_mu() {
     settle(&mut v, 800);
     let g = ground();
     // 静止烧胎：后驱满油，后轮打滑
-    let spin = VehicleInput { throttle: 1.0, ..Default::default() };
+    let spin = VehicleInput {
+        throttle: 1.0,
+        ..Default::default()
+    };
     for _ in 0..4000 {
         v.step(&g, &spin, DT);
     }
@@ -77,7 +83,8 @@ fn slip_heats_tires_and_raises_mu() {
     let front_temp = v.wheel_thermal(0).tire_temp_c;
     println!(
         "rear {rear_temp:.1}°C (spin {:.1}, slide {:.1}) front {front_temp:.1}°C",
-        v.state().wheels[2].spin_vel, v.state().wheels[2].slide_speed
+        v.state().wheels[2].spin_vel,
+        v.state().wheels[2].slide_speed
     );
     assert!(rear_temp > AMBIENT_C + 0.5, "rear = {rear_temp}");
     assert!(rear_temp > front_temp);
@@ -90,8 +97,14 @@ fn repeated_braking_fades_then_recovers() {
     let mut v = spawn();
     settle(&mut v, 800);
     let g = ground();
-    let full = VehicleInput { throttle: 1.0, ..Default::default() };
-    let brake = VehicleInput { brake: 1.0, ..Default::default() };
+    let full = VehicleInput {
+        throttle: 1.0,
+        ..Default::default()
+    };
+    let brake = VehicleInput {
+        brake: 1.0,
+        ..Default::default()
+    };
     // 两轮 100→20 km/h 减速
     for _ in 0..2 {
         while v.state().speed_mps < 27.0 {
@@ -121,11 +134,18 @@ fn driving_airflow_cools_hot_tires_faster_than_parked() {
         let mut v = spawn();
         settle(&mut v, 800);
         let g = ground();
-        let full = VehicleInput { throttle: 1.0, ..Default::default() };
+        let full = VehicleInput {
+            throttle: 1.0,
+            ..Default::default()
+        };
         while v.state().speed_mps < 27.0 {
             v.step(&g, &full, DT);
         }
-        let corner = VehicleInput { throttle: 0.8, steer: 0.35, ..Default::default() };
+        let corner = VehicleInput {
+            throttle: 0.8,
+            steer: 0.35,
+            ..Default::default()
+        };
         for _ in 0..5000 {
             v.step(&g, &corner, DT);
         }
@@ -158,10 +178,11 @@ fn driving_airflow_cools_hot_tires_faster_than_parked() {
     }
     let ta = airborne.wheel_thermal(0).tire_temp_c;
     let tp = parked.wheel_thermal(0).tire_temp_c;
-    println!(
-        "hot {hot:.1}°C | moving airflow cooled to {ta:.1}°C | parked cooled to {tp:.1}°C"
+    println!("hot {hot:.1}°C | moving airflow cooled to {ta:.1}°C | parked cooled to {tp:.1}°C");
+    assert!(
+        ta < tp - 3.0,
+        "moving {ta} should cool faster than parked {tp}"
     );
-    assert!(ta < tp - 3.0, "moving {ta} should cool faster than parked {tp}");
     assert!(tp < hot - 1.0, "parked should still cool passively");
 }
 
@@ -172,7 +193,11 @@ fn thermal_state_is_deterministic() {
         let mut v = spawn();
         settle(&mut v, 800);
         let g = ground();
-        let inp = VehicleInput { throttle: 0.8, steer: 0.4, ..Default::default() };
+        let inp = VehicleInput {
+            throttle: 0.8,
+            steer: 0.4,
+            ..Default::default()
+        };
         for _ in 0..3000 {
             v.step(&g, &inp, DT);
         }

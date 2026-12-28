@@ -22,7 +22,7 @@ fn main() {
     let track = root.track(&track_key).unwrap();
     let data = root.car("45gt").unwrap();
     let dims = root.body_dims("45gt").unwrap();
-    let vehicle = Vehicle::with_wheel_and_body(
+    let vehicle = rd3_core::support::vehicle_with_wheel_and_body(
         &data,
         root.wheel_geometry("45gt").unwrap(),
         dims.map(|d| d.0),

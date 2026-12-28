@@ -73,7 +73,7 @@ impl SurfaceProbe for SplitSurface {
 }
 
 fn spawn(car_id: &str, layout: &str) -> Vehicle {
-    let mut v = Vehicle::new(&car(car_id, layout));
+    let mut v = rd3_core::support::vehicle(&car(car_id, layout));
     v.place(Vec3::Y * v.params().cg_height_m, 0.0);
     v
 }
@@ -101,11 +101,18 @@ fn open_differential_spins_low_grip_wheel_with_equal_torque() {
         let tq = v.drivetrain_diagnostics().wheel_torque_nm;
         max_tq_diff = max_tq_diff.max((tq[2] - tq[3]).abs());
     }
-    assert!(max_tq_diff < 1.0, "开式差速器扭矩应始终左右相等: {max_tq_diff}");
+    assert!(
+        max_tq_diff < 1.0,
+        "开式差速器扭矩应始终左右相等: {max_tq_diff}"
+    );
     let d = v.drivetrain_diagnostics();
     let st = v.state();
     // 开式差速器：左右后轮扭矩恒等（正扭矩驱动），前轮不驱动。
-    assert!(d.wheel_torque_nm[2] > 50.0, "右后应仍有驱动力矩 {:?}", d.wheel_torque_nm);
+    assert!(
+        d.wheel_torque_nm[2] > 50.0,
+        "右后应仍有驱动力矩 {:?}",
+        d.wheel_torque_nm
+    );
     assert!(
         (d.wheel_torque_nm[2] - d.wheel_torque_nm[3]).abs() < 1.0,
         "开式差速器左右扭矩必须相等: {:?}",
@@ -127,7 +134,8 @@ fn open_differential_spins_low_grip_wheel_with_equal_torque() {
     let reduction = 1.0 / v.params().gear_ratios[(st.gear.max(1) - 1) as usize];
     let mean_omega = (st.wheels[2].spin_vel + st.wheels[3].spin_vel) * 0.5;
     assert!(
-        st.rpm > (mean_omega * reduction).clamp(v.params().idle_rad_s, v.params().redline_rad_s) * 0.5,
+        st.rpm
+            > (mean_omega * reduction).clamp(v.params().idle_rad_s, v.params().redline_rad_s) * 0.5,
         "rpm 应跟随机壳转速: rpm={} mean*r={}",
         st.rpm,
         mean_omega * reduction
@@ -269,8 +277,5 @@ fn lsd_limits_low_grip_wheelspin() {
         lsd.2 > open.2 + 0.1,
         "LSD 把扭矩移向高附着轮，车应跑得更快: open={open:?} lsd={lsd:?}"
     );
-    assert!(
-        lsd.3 < 1.0,
-        "LSD 两侧扭矩之和应仍等于输入扭矩: lsd={lsd:?}"
-    );
+    assert!(lsd.3 < 1.0, "LSD 两侧扭矩之和应仍等于输入扭矩: lsd={lsd:?}");
 }

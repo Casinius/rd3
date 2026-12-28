@@ -40,7 +40,7 @@ fn test_car(mass_kg: f32) -> CarData {
 
 /// 构造等轮距的测试车（前/后 half_track 都设为 0.8 m），并覆盖侧倾中心高度。
 fn spawn_with_roll_center(mass_kg: f32, h_rc: f32) -> Vehicle {
-    let mut v = Vehicle::new(&test_car(mass_kg));
+    let mut v = rd3_core::support::vehicle(&test_car(mass_kg));
     {
         let p = v.params_mut();
         p.half_track_front_m = 0.8;
@@ -139,7 +139,12 @@ fn total_lateral_load_transfer_matches_theory_and_is_independent_of_roll_center(
         let theory = mass * sample.lat_accel * cg / track;
         println!(
             "h_rc={h_rc}: a_y={:.3} m/s² totalΔ={:.1} N theory={:.1} N (front={:.1} rear={:.1}) roll={:.4} rad",
-            sample.lat_accel, total, theory, sample.front_transfer, sample.rear_transfer, sample.roll_rad
+            sample.lat_accel,
+            total,
+            theory,
+            sample.front_transfer,
+            sample.rear_transfer,
+            sample.roll_rad
         );
         assert!(
             total.abs() > 100.0,
@@ -209,10 +214,12 @@ fn straight_static_wheel_loads_are_unchanged_by_roll_center() {
     // 同轴左右静态载荷应相等（±2 N）。
     let w = v1.state().wheels;
     assert!(
-        (w[0].load_n - w[1].load_n).abs() < 2.0
-            && (w[2].load_n - w[3].load_n).abs() < 2.0,
+        (w[0].load_n - w[1].load_n).abs() < 2.0 && (w[2].load_n - w[3].load_n).abs() < 2.0,
         "静态左右载荷不相等: FL={:.1} FR={:.1} RL={:.1} RR={:.1}",
-        w[0].load_n, w[1].load_n, w[2].load_n, w[3].load_n
+        w[0].load_n,
+        w[1].load_n,
+        w[2].load_n,
+        w[3].load_n
     );
     let total: f32 = w.iter().map(|x| x.load_n).sum();
     let weight = v1.params().mass_kg * 9.81;
@@ -244,10 +251,12 @@ fn straight_static_wheel_loads_are_unchanged_by_roll_center() {
     }
     let w = v.state().wheels;
     assert!(
-        (w[0].load_n - w[1].load_n).abs() < 5.0
-            && (w[2].load_n - w[3].load_n).abs() < 5.0,
+        (w[0].load_n - w[1].load_n).abs() < 5.0 && (w[2].load_n - w[3].load_n).abs() < 5.0,
         "直线匀速左右轮载差过大: FL={:.1} FR={:.1} RL={:.1} RR={:.1}",
-        w[0].load_n, w[1].load_n, w[2].load_n, w[3].load_n
+        w[0].load_n,
+        w[1].load_n,
+        w[2].load_n,
+        w[3].load_n
     );
     let total: f32 = w.iter().map(|x| x.load_n).sum();
     assert!(
@@ -290,7 +299,9 @@ fn heavy_high_roll_center_remains_finite() {
             "Heavy 状态发散"
         );
         assert!(
-            st.wheels.iter().all(|w| w.load_n.is_finite() && w.load_n >= 0.0),
+            st.wheels
+                .iter()
+                .all(|w| w.load_n.is_finite() && w.load_n >= 0.0),
             "Heavy 轮载异常: {:?}",
             st.wheels.map(|w| w.load_n)
         );
@@ -300,4 +311,63 @@ fn heavy_high_roll_center_remains_finite() {
         total.is_finite() && total > 0.2 * 2000.0 * 9.81 && total < 4.0 * 2000.0 * 9.81,
         "Heavy 总轮载异常: {total}"
     );
+}
+
+/// ⑤ 解析器派生的 Hardpoint 车：侧倾中心来自几何运动学，step 保持有限。
+#[test]
+fn resolver_derived_hardpoint_uses_geometric_roll_center() {
+    use rd3_core::assets::{CarData, Mech, MechFile};
+    let car = CarData {
+        car_id: "unit_hardpoint".into(),
+        mech: MechFile {
+            named: Mech {
+                mass_kg: Some(1200.0),
+                ..Default::default()
+            },
+        },
+        sim_mech: None,
+        curve: None,
+    };
+    let mut v = rd3_core::support::vehicle(&car);
+    {
+        let p = v.params();
+        for a in 0..2 {
+            let rc = p.axles[a].kinematics.roll_center_height();
+            assert!(rc.is_finite() && rc.abs() <= 3.0);
+            assert_eq!(p.roll_center(a * 2), rc);
+            assert_eq!(p.roll_center(a * 2 + 1), rc);
+        }
+    }
+    v.place(Vec3::Y * v.params().cg_height_m, 0.0);
+    let mut s = *v.state();
+    s.velocity = Vec3::Z * 15.0;
+    for i in 0..4 {
+        let r = v.params().wheel_radius(i);
+        s.wheels[i].spin_vel = 15.0 / r;
+    }
+    *v.state_mut() = s;
+    for _ in 0..1000 {
+        let speed = v.state().speed_mps;
+        let throttle = ((15.0 - speed) * 0.6).clamp(0.0, 1.0);
+        v.step(
+            &GROUND,
+            &VehicleInput {
+                throttle,
+                steer: 0.05,
+                ..Default::default()
+            },
+            DT,
+        );
+        let st = v.state();
+        assert!(
+            st.position.is_finite()
+                && st.velocity.is_finite()
+                && st.angular_velocity.is_finite()
+                && st.rotation.is_finite()
+                && st
+                    .wheels
+                    .iter()
+                    .all(|w| w.load_n.is_finite() && w.load_n >= 0.0)
+        );
+    }
 }

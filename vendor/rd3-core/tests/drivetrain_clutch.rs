@@ -54,7 +54,7 @@ fn ground() -> FlatGround {
 }
 
 fn spawn(car: &CarData) -> Vehicle {
-    let mut v = Vehicle::new(car);
+    let mut v = rd3_core::support::vehicle(car);
     let h = v.params().cg_height_m + 0.02;
     v.place(Vec3::new(0.0, h, 0.0), 0.0);
     for _ in 0..1000 {
@@ -217,7 +217,11 @@ fn braking_to_stop_disengages_and_holds_idle() {
     let d = v.drivetrain_diagnostics();
     let st = v.state();
     let idle = v.params().idle_rad_s;
-    assert!(d.clutch_engagement < 0.05, "刹停后应自动分离: {}", d.clutch_engagement);
+    assert!(
+        d.clutch_engagement < 0.05,
+        "刹停后应自动分离: {}",
+        d.clutch_engagement
+    );
     assert!(!d.clutch_locked);
     assert!(
         (d.engine_omega_rad_s - idle).abs() < 15.0,
@@ -226,7 +230,10 @@ fn braking_to_stop_disengages_and_holds_idle() {
         idle
     );
     assert!((st.rpm - idle).abs() < 1.0);
-    assert!(d.engine_torque_nm.abs() < 1.0, "分离后不应有驱动扭矩传给车轮");
+    assert!(
+        d.engine_torque_nm.abs() < 1.0,
+        "分离后不应有驱动扭矩传给车轮"
+    );
     assert!(st.speed_mps < 0.05, "应保持静止: {}", st.speed_mps);
 }
 
@@ -259,9 +266,16 @@ fn reverse_gear_engages_and_drives_backwards() {
     }
     let st = v.state();
     assert_eq!(st.gear, -1);
-    assert!(st.forward_speed_mps < -0.2, "倒挡应产生负前进速度: {}", st.forward_speed_mps);
+    assert!(
+        st.forward_speed_mps < -0.2,
+        "倒挡应产生负前进速度: {}",
+        st.forward_speed_mps
+    );
     assert!(st.position.z < z0 - 0.1, "应沿 -Z 移动");
-    assert!(locked_any, "倒挡起步后离合器应能锁止（lock_step={lock_step:?}）");
+    assert!(
+        locked_any,
+        "倒挡起步后离合器应能锁止（lock_step={lock_step:?}）"
+    );
 }
 
 #[test]

@@ -8,7 +8,7 @@
 
 use glam::Vec3;
 use rd3_core::assets::AssetRoot;
-use rd3_core::sim::{DiscPatch, FlatGround, SurfaceProbe, Vehicle, VehicleInput, SUBSTEP_HZ};
+use rd3_core::sim::{DiscPatch, FlatGround, SUBSTEP_HZ, SurfaceProbe, Vehicle, VehicleInput};
 
 const DT: f32 = 1.0 / SUBSTEP_HZ;
 
@@ -48,16 +48,26 @@ fn spawn(root: &AssetRoot, id: &str) -> Vehicle {
     let wheel = root.wheel_geometry(id).ok().flatten();
     let dims = root.body_dims(id).ok().flatten();
     let axle_z = root.axle_z_positions(id).ok().flatten();
-    let mut v = Vehicle::with_wheel_and_body(&car, wheel, None, axle_z, dims);
+    let mut v = rd3_core::support::vehicle_with_wheel_and_body(&car, wheel, None, axle_z, dims);
     v.place(Vec3::new(0.0, 1.2, 0.0), 0.0);
     v
 }
 
 fn main() {
-    let ids: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with("--")).collect();
-    let ids = if ids.is_empty() { vec!["hc06".to_string()] } else { ids };
+    let ids: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| !a.starts_with("--"))
+        .collect();
+    let ids = if ids.is_empty() {
+        vec!["hc06".to_string()]
+    } else {
+        ids
+    };
     let root = AssetRoot::from_env();
-    let g = FlatGround { height: 0.0, surface: 0 };
+    let g = FlatGround {
+        height: 0.0,
+        surface: 0,
+    };
 
     println!(
         "{:<6} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>6} {:>7}",
@@ -78,9 +88,14 @@ fn main() {
                 .collect();
             eprintln!(
                 "  settled pos_y={:.3} cg={:.3} rest=[{:.3},{:.3}] susp_len=[{:.3},{:.3}] hub_y_mm={hub:?} radius=[{:.3},{:.3}]",
-                st.position.y, pr.cg_height_m, pr.susp_rest_len[0], pr.susp_rest_len[2],
-                st.wheels[0].suspension_len_m, st.wheels[2].suspension_len_m,
-                pr.wheel_radius_front_m, pr.wheel_radius_rear_m
+                st.position.y,
+                pr.cg_height_m,
+                pr.susp_rest_len[0],
+                pr.susp_rest_len[2],
+                st.wheels[0].suspension_len_m,
+                st.wheels[2].suspension_len_m,
+                pr.wheel_radius_front_m,
+                pr.wheel_radius_rear_m
             );
         }
         let sag_mm = (0..4)
@@ -89,12 +104,19 @@ fn main() {
             / 4.0;
 
         // ---- 1. 稳态绕圈 ----
-        let mut full = VehicleInput { throttle: 1.0, ..Default::default() };
+        let mut full = VehicleInput {
+            throttle: 1.0,
+            ..Default::default()
+        };
         let mut v1 = spawn(&root, id);
         while v1.state().speed_mps < 22.0 {
             v1.step(&g, &full, DT);
         }
-        full = VehicleInput { throttle: 0.45, steer: 0.10, ..Default::default() };
+        full = VehicleInput {
+            throttle: 0.45,
+            steer: 0.10,
+            ..Default::default()
+        };
         // 稳态段的实测侧向加速度（速度矢量差分里垂直于速度的分量）。
         let mut prev_v = v1.state().velocity;
         let mut lat_sum = 0.0f32;
@@ -119,15 +141,24 @@ fn main() {
         let roll = right.dot(Vec3::Y).asin().to_degrees();
         let pitch = (-fwd.y).asin().to_degrees();
         let travel_m = (0..4)
-            .map(|i| (st.wheels[i].suspension_len_m - (pr.susp_rest_len[i] - sag_mm / 1000.0)).abs())
+            .map(|i| {
+                (st.wheels[i].suspension_len_m - (pr.susp_rest_len[i] - sag_mm / 1000.0)).abs()
+            })
             .fold(0.0f32, f32::max);
         let travel_mm = travel_m * 1000.0;
         let _ = up;
 
         // ---- 2. 过坎 ----
-        let bump = Bump { z0: 40.0, len: 1.6, height: 0.08 };
+        let bump = Bump {
+            z0: 40.0,
+            len: 1.6,
+            height: 0.08,
+        };
         let mut v2 = spawn(&root, id);
-        let straight = VehicleInput { throttle: 1.0, ..Default::default() };
+        let straight = VehicleInput {
+            throttle: 1.0,
+            ..Default::default()
+        };
         let mut peak_mm = 0.0f32;
         let mut peak_vy = 0.0f32;
         let mut passed = false;
@@ -152,8 +183,19 @@ fn main() {
 
         println!(
             "{:<6} {:>8.1} {:>8.1} {:>8.2} {:>8.2} {:>8.1} {:>8.2} {:>6.2} {:>7.2}",
-            id, sag_mm, travel_mm, roll, pitch, peak_mm, peak_vy, a_lat / 9.81,
-            if a_lat > 0.1 { roll / (a_lat / 9.81) } else { 0.0 }
+            id,
+            sag_mm,
+            travel_mm,
+            roll,
+            pitch,
+            peak_mm,
+            peak_vy,
+            a_lat / 9.81,
+            if a_lat > 0.1 {
+                roll / (a_lat / 9.81)
+            } else {
+                0.0
+            }
         );
         if std::env::var("RD3_DBG_STIFF").is_ok() {
             let track = pr.half_track_front_m + pr.half_track_rear_m;
@@ -162,9 +204,15 @@ fn main() {
             let k_roll_arb = (pr.arb_front_n_per_m + pr.arb_rear_n_per_m) * track * track * 0.5;
             eprintln!(
                 "  mass={:.0} cg={:.3} a_f={:.3} a_r={:.3} trk={:.2}  k_f={:.0} k_r={:.0} arb_f={:.0} arb_r={:.0}",
-                pr.mass_kg, pr.cg_height_m, pr.half_track_front_m, pr.half_track_rear_m,
-                track, pr.spring_front_n_per_m, pr.spring_rear_n_per_m,
-                pr.arb_front_n_per_m, pr.arb_rear_n_per_m
+                pr.mass_kg,
+                pr.cg_height_m,
+                pr.half_track_front_m,
+                pr.half_track_rear_m,
+                track,
+                pr.spring_front_n_per_m,
+                pr.spring_rear_n_per_m,
+                pr.arb_front_n_per_m,
+                pr.arb_rear_n_per_m
             );
             eprintln!(
                 "  roll stiffness: springs {:.1} kNm/rad  arb {:.1} kNm/rad  => gradient {:.2} deg/g",

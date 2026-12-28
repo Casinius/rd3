@@ -39,10 +39,7 @@ fn tarmac_is_unity_and_loose_surfaces_are_lower() {
         (0.40..=0.55).contains(&grs),
         "grass 应≈0.40-0.55，实际 {grs}"
     );
-    assert!(
-        (0.42..=0.58).contains(&ds),
-        "dirt 应≈0.5，实际 {ds}"
-    );
+    assert!((0.42..=0.58).contains(&ds), "dirt 应≈0.5，实际 {ds}");
     assert!(gs < ts && grs < ts && ds < ts, "非铺装不应高于沥青");
     assert!(grs < gs && ds < gs, "砾石应高于草地/泥地");
     assert!(cs < 0.1, "零抓地表面应接近 0，实际 {cs}");

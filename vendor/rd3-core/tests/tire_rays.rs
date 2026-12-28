@@ -56,7 +56,7 @@ impl SurfaceProbe for CountingGround {
 #[test]
 fn three_rays_per_wheel_plus_one_belly_ray() {
     let ground = CountingGround { rays: Cell::new(0) };
-    let mut vehicle = Vehicle::new(&test_car());
+    let mut vehicle = rd3_core::support::vehicle(&test_car());
     vehicle.place(Vec3::Y * vehicle.params().cg_height_m, 0.0);
     vehicle.step(&ground, &Default::default(), 1.0 / 1000.0);
 

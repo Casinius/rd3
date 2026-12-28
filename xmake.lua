@@ -50,6 +50,18 @@ add_phony("rd3-core-test", function (batchcmds)
     cargo(batchcmds, {"test", "-p", "rd3-core"})
 end)
 
+add_phony("rd3-sim-test", function (batchcmds)
+    cargo(batchcmds, {"test", "-p", "rd3-sim"})
+end)
+
+add_phony("rd3-vehicle-data-test", function (batchcmds)
+    cargo(batchcmds, {"test", "-p", "rd3-vehicle-data"})
+end)
+
+add_phony("rd3-race-shim-test", function (batchcmds)
+    cargo(batchcmds, {"test", "-p", "rd3-race-shim"})
+end)
+
 add_phony("rd3-ffi-test", function (batchcmds)
     cargo(batchcmds, {"test", "-p", "rd3-bridge"})
 end)

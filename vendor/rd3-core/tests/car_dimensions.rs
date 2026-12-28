@@ -28,8 +28,16 @@ fn hs2k_uses_stock_ap_dimensions() {
     assert!((f - 1.2).abs() < 1e-4 && (r + 1.2).abs() < 1e-4, "{f} {r}");
     // 半轮距：0.735 前、0.755 后。后比前宽是 S2000 真实特征，
     // 0.965 窄距先验方向相反，整字段覆盖而非乘系数。
-    assert!((t.half_track_front_m - 0.735).abs() < 1e-4, "{}", t.half_track_front_m);
-    assert!((t.half_track_rear_m - 0.755).abs() < 1e-4, "{}", t.half_track_rear_m);
+    assert!(
+        (t.half_track_front_m - 0.735).abs() < 1e-4,
+        "{}",
+        t.half_track_front_m
+    );
+    assert!(
+        (t.half_track_rear_m - 0.755).abs() < 1e-4,
+        "{}",
+        t.half_track_rear_m
+    );
 }
 
 #[test]
@@ -40,9 +48,20 @@ fn hnsx_uses_stock_na1_dimensions() {
     let t = derive(&car("hnsx"), None);
     assert!((t.wheelbase_m - 2.53).abs() < 1e-4, "{}", t.wheelbase_m);
     let (f, r) = (t.axle_front_z_m.unwrap(), t.axle_rear_z_m.unwrap());
-    assert!((f - 1.265).abs() < 1e-4 && (r + 1.265).abs() < 1e-4, "{f} {r}");
-    assert!((t.half_track_front_m - 0.755).abs() < 1e-4, "{}", t.half_track_front_m);
-    assert!((t.half_track_rear_m - 0.765).abs() < 1e-4, "{}", t.half_track_rear_m);
+    assert!(
+        (f - 1.265).abs() < 1e-4 && (r + 1.265).abs() < 1e-4,
+        "{f} {r}"
+    );
+    assert!(
+        (t.half_track_front_m - 0.755).abs() < 1e-4,
+        "{}",
+        t.half_track_front_m
+    );
+    assert!(
+        (t.half_track_rear_m - 0.765).abs() < 1e-4,
+        "{}",
+        t.half_track_rear_m
+    );
 }
 
 #[test]
@@ -52,9 +71,20 @@ fn hc06_uses_stock_ep3_dimensions() {
     let t = derive(&car("hc06"), None);
     assert!((t.wheelbase_m - 2.57).abs() < 1e-4, "{}", t.wheelbase_m);
     let (f, r) = (t.axle_front_z_m.unwrap(), t.axle_rear_z_m.unwrap());
-    assert!((f - 1.285).abs() < 1e-4 && (r + 1.285).abs() < 1e-4, "{f} {r}");
-    assert!((t.half_track_front_m - 0.735).abs() < 1e-4, "{}", t.half_track_front_m);
-    assert!((t.half_track_rear_m - 0.735).abs() < 1e-4, "{}", t.half_track_rear_m);
+    assert!(
+        (f - 1.285).abs() < 1e-4 && (r + 1.285).abs() < 1e-4,
+        "{f} {r}"
+    );
+    assert!(
+        (t.half_track_front_m - 0.735).abs() < 1e-4,
+        "{}",
+        t.half_track_front_m
+    );
+    assert!(
+        (t.half_track_rear_m - 0.735).abs() < 1e-4,
+        "{}",
+        t.half_track_rear_m
+    );
 }
 
 #[test]
@@ -64,11 +94,26 @@ fn fpau_msv4_use_fpa_dimensions_and_mass() {
     // msv4 是同一台车的重复条目，均需覆盖。
     for id in ["fpau", "msv4"] {
         let t = derive(&car(id), None);
-        assert!((t.wheelbase_m - 2.667).abs() < 1e-4, "{id} {}", t.wheelbase_m);
+        assert!(
+            (t.wheelbase_m - 2.667).abs() < 1e-4,
+            "{id} {}",
+            t.wheelbase_m
+        );
         let (f, r) = (t.axle_front_z_m.unwrap(), t.axle_rear_z_m.unwrap());
-        assert!((f - 1.3335).abs() < 1e-4 && (r + 1.3335).abs() < 1e-4, "{id} {f} {r}");
-        assert!((t.half_track_front_m - 0.7365).abs() < 1e-4, "{id} {}", t.half_track_front_m);
-        assert!((t.half_track_rear_m - 0.7235).abs() < 1e-4, "{id} {}", t.half_track_rear_m);
+        assert!(
+            (f - 1.3335).abs() < 1e-4 && (r + 1.3335).abs() < 1e-4,
+            "{id} {f} {r}"
+        );
+        assert!(
+            (t.half_track_front_m - 0.7365).abs() < 1e-4,
+            "{id} {}",
+            t.half_track_front_m
+        );
+        assert!(
+            (t.half_track_rear_m - 0.7235).abs() < 1e-4,
+            "{id} {}",
+            t.half_track_rear_m
+        );
         // 官方干重覆盖 CSV 890（差 68%）。
         assert!((t.mass_kg - 530.0).abs() < 1e-3, "{id} {}", t.mass_kg);
     }
@@ -82,9 +127,20 @@ fn doff_uses_stock_pajero_evolution_dimensions() {
     let t = derive(&car("doff"), None);
     assert!((t.wheelbase_m - 2.42).abs() < 1e-4, "{}", t.wheelbase_m);
     let (f, r) = (t.axle_front_z_m.unwrap(), t.axle_rear_z_m.unwrap());
-    assert!((f - 1.21).abs() < 1e-4 && (r + 1.21).abs() < 1e-4, "{f} {r}");
-    assert!((t.half_track_front_m - 0.795).abs() < 1e-4, "{}", t.half_track_front_m);
-    assert!((t.half_track_rear_m - 0.795).abs() < 1e-4, "{}", t.half_track_rear_m);
+    assert!(
+        (f - 1.21).abs() < 1e-4 && (r + 1.21).abs() < 1e-4,
+        "{f} {r}"
+    );
+    assert!(
+        (t.half_track_front_m - 0.795).abs() < 1e-4,
+        "{}",
+        t.half_track_front_m
+    );
+    assert!(
+        (t.half_track_rear_m - 0.795).abs() < 1e-4,
+        "{}",
+        t.half_track_rear_m
+    );
     assert!((t.mass_kg - 1970.0).abs() < 1e-3, "{}", t.mass_kg);
 }
 
@@ -97,9 +153,20 @@ fn gt45_uses_w196_streamliner_dimensions() {
     let t = derive(&car("45gt"), None);
     assert!((t.wheelbase_m - 2.35).abs() < 1e-4, "{}", t.wheelbase_m);
     let (f, r) = (t.axle_front_z_m.unwrap(), t.axle_rear_z_m.unwrap());
-    assert!((f - 1.175).abs() < 1e-4 && (r + 1.175).abs() < 1e-4, "{f} {r}");
-    assert!((t.half_track_front_m - 0.665).abs() < 1e-4, "{}", t.half_track_front_m);
-    assert!((t.half_track_rear_m - 0.674).abs() < 1e-4, "{}", t.half_track_rear_m);
+    assert!(
+        (f - 1.175).abs() < 1e-4 && (r + 1.175).abs() < 1e-4,
+        "{f} {r}"
+    );
+    assert!(
+        (t.half_track_front_m - 0.665).abs() < 1e-4,
+        "{}",
+        t.half_track_front_m
+    );
+    assert!(
+        (t.half_track_rear_m - 0.674).abs() < 1e-4,
+        "{}",
+        t.half_track_rear_m
+    );
     assert!((t.mass_kg - 829.0).abs() < 1e-3, "{}", t.mass_kg);
 }
 
@@ -107,7 +174,15 @@ fn gt45_uses_w196_streamliner_dimensions() {
 fn other_cars_keep_derived_dimensions() {
     let t = derive(&car("hs2k"), None);
     let other = derive(&car("test"), None);
-    assert!((other.wheelbase_m - 1.97437).abs() < 1e-3, "{}", other.wheelbase_m); // CSV 兑底，覆盖不外溢
+    assert!(
+        (other.wheelbase_m - 1.97437).abs() < 1e-3,
+        "{}",
+        other.wheelbase_m
+    ); // CSV 兑底，覆盖不外溢
     assert_ne!(other.wheelbase_m, t.wheelbase_m);
-    assert!((other.half_track_front_m - 0.903055).abs() < 1e-3, "{}", other.half_track_front_m); // 1806.11/2000
+    assert!(
+        (other.half_track_front_m - 0.903055).abs() < 1e-3,
+        "{}",
+        other.half_track_front_m
+    ); // 1806.11/2000
 }

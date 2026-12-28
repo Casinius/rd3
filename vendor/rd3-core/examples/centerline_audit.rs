@@ -87,7 +87,11 @@ fn main() {
             overlap as f32 * 100.0 / pts.len() as f32,
             examples
                 .iter()
-                .map(|(a, b, d)| ((a / 10.0).round() * 10.0, (b / 10.0).round() * 10.0, (d * 10.0).round() / 10.0))
+                .map(|(a, b, d)| (
+                    (a / 10.0).round() * 10.0,
+                    (b / 10.0).round() * 10.0,
+                    (d * 10.0).round() / 10.0
+                ))
                 .collect::<Vec<_>>()
         );
     }

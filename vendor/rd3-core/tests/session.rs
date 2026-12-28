@@ -53,7 +53,7 @@ fn square_line() -> Centerline {
 fn identical_sessions_are_bit_identical() {
     let run = || {
         let ground = flat_ground();
-        let mut vehicle = Vehicle::new(&test_car());
+        let mut vehicle = rd3_core::support::vehicle(&test_car());
         vehicle.place(Vec3::new(0.0, 1.0, 0.0), 0.0);
         let mut session = DriveSession::new(vehicle, None);
         let mut positions = Vec::with_capacity(500);
@@ -73,7 +73,7 @@ fn timing_follows_simulated_physics_time() {
     let ground = flat_ground();
     let line = square_line();
     let (p, tangent) = line.point_at(0.0);
-    let mut vehicle = Vehicle::new(&test_car());
+    let mut vehicle = rd3_core::support::vehicle(&test_car());
     vehicle.place(
         p + Vec3::Y * (vehicle.params().cg_height_m + 0.02),
         tangent.x.atan2(tangent.z),
@@ -96,7 +96,7 @@ fn timing_follows_simulated_physics_time() {
 #[test]
 fn full_throttle_accelerates() {
     let ground = flat_ground();
-    let mut vehicle = Vehicle::new(&test_car());
+    let mut vehicle = rd3_core::support::vehicle(&test_car());
     vehicle.place(Vec3::new(0.0, 1.0, 0.0), 0.0);
     let mut session = DriveSession::new(vehicle, None);
     for _ in 0..250 {
@@ -111,7 +111,8 @@ fn full_throttle_accelerates() {
 
 #[test]
 fn reset_to_line_clears_motion_and_preserves_progress() {
-    let mut session = DriveSession::new(Vehicle::new(&test_car()), Some(square_line()));
+    let mut session =
+        DriveSession::new(rd3_core::support::vehicle(&test_car()), Some(square_line()));
     assert!(session.place_on_line(42.0, 8.0, false));
     session.update(
         &flat_ground(),
@@ -147,7 +148,7 @@ fn reset_to_line_clears_motion_and_preserves_progress() {
 
 #[test]
 fn reset_without_centerline_leaves_session_unchanged() {
-    let mut vehicle = Vehicle::new(&test_car());
+    let mut vehicle = rd3_core::support::vehicle(&test_car());
     vehicle.place(Vec3::new(10.0, 1.0, 20.0), 0.0);
     vehicle.state_mut().velocity = Vec3::Z * 7.0;
     let mut session = DriveSession::new(vehicle, None);

@@ -27,7 +27,7 @@ fn params(car_id: &str) -> rd3_core::sim::CarParams {
         sim_mech: None,
         curve: None,
     };
-    Vehicle::new(&car).params().clone()
+    rd3_core::support::vehicle(&car).params().clone()
 }
 
 fn mean_tan(fl: f32, fr: f32) -> f32 {

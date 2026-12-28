@@ -9,7 +9,7 @@ use glam::Vec3;
 use rd3_core::{
     assets::AssetRoot,
     racing::find_track_start,
-    sim::{Vehicle, VehicleInput, SUBSTEP_HZ},
+    sim::{SUBSTEP_HZ, Vehicle, VehicleInput},
 };
 
 fn main() {
@@ -21,7 +21,7 @@ fn main() {
     let (start, yaw) = find_track_start(&track).expect("start");
     let car = root.car("45gt").expect("car");
     let dims = root.body_dims("45gt").ok().flatten();
-    let base = Vehicle::with_wheel_and_body(
+    let base = rd3_core::support::vehicle_with_wheel_and_body(
         &car,
         root.wheel_geometry("45gt").ok().flatten(),
         dims.map(|d| d.0),
@@ -43,7 +43,7 @@ fn main() {
         let mut v = {
             let car = root.car("45gt").unwrap();
             let dims = root.body_dims("45gt").ok().flatten();
-            Vehicle::with_wheel_and_body(
+            rd3_core::support::vehicle_with_wheel_and_body(
                 &car,
                 root.wheel_geometry("45gt").ok().flatten(),
                 dims.map(|d| d.0),

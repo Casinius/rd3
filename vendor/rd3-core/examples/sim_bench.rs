@@ -40,7 +40,13 @@ fn main() {
     let mut racers = Vec::new();
     let mut length_m = 0.0_f32;
     for (name, pace, offset) in seats {
-        let vehicle = Vehicle::with_wheel_and_body(&data, wheel, dims.map(|d| d.0), axle_z, dims);
+        let vehicle = rd3_core::support::vehicle_with_wheel_and_body(
+            &data,
+            wheel,
+            dims.map(|d| d.0),
+            axle_z,
+            dims,
+        );
         let session = DriveSession::start(vehicle, &track).expect("centerline");
         length_m = session
             .line()
@@ -90,8 +96,5 @@ fn main() {
         samples[samples.len() - 1],
         field.racers.len()
     );
-    println!(
-        "→ 60 fps 预算 16.67 ms 的 {:.1}%",
-        mean / 16.67 * 100.0
-    );
+    println!("→ 60 fps 预算 16.67 ms 的 {:.1}%", mean / 16.67 * 100.0);
 }

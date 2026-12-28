@@ -95,7 +95,7 @@ fn flat_upright_shoulder_zero_matches_legacy_disc_and_steady_force() {
     assert!(contact.normal.distance(Vec3::Y) < 1e-5);
 
     // 稳态整车横向力仍与刷子解析 oracle 一致（沿用 tire_transient 的 5% 容差）。
-    let mut v = Vehicle::new(&test_car());
+    let mut v = rd3_core::support::vehicle(&test_car());
     v.set_tire_shoulder_radius(0.0, 0.0);
     v.place(Vec3::Y * v.params().cg_height_m, 0.0);
     let speed = 30.0f32;

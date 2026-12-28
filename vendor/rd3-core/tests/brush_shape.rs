@@ -117,7 +117,11 @@ fn restitution_at_peak_is_physical() {
             .fold((0.0, 0.0), |a, b| if b.1 > a.1 { b } else { a });
         // 峰值处的归一化滑移（无量纲 u/L）即峰值滑移率量级
         let peak_ratio = peak.0;
-        println!("{id}: 峰值归一化滑移 {:.2}（{:.1}%）", peak.0, peak_ratio * 100.0);
+        println!(
+            "{id}: 峰值归一化滑移 {:.2}（{:.1}%）",
+            peak.0,
+            peak_ratio * 100.0
+        );
         assert!(
             peak_ratio > 0.01 && peak_ratio < 0.60,
             "{id} 峰值滑移率 {peak_ratio} 不合理"
@@ -234,7 +238,10 @@ fn self_aligning_moment_is_zero_without_lateral_force() {
     let mut prev_mz = 0.0;
     for sy in [-1e-3f32, -1e-4, 0.0, 1e-4, 1e-3] {
         let f = t.force_from_normalized_slip(0.05, sy, 3000.0, 1.0, 0.0);
-        assert!(f.mz.abs() <= f.fy.abs() * f.trail_m + 1e-4, "Mz 应为 -Fy·trail: {f:?}");
+        assert!(
+            f.mz.abs() <= f.fy.abs() * f.trail_m + 1e-4,
+            "Mz 应为 -Fy·trail: {f:?}"
+        );
         if sy == 0.0 {
             assert!(f.mz.abs() < 1e-6 && f.fy.abs() < 1e-6);
         }
@@ -276,9 +283,7 @@ fn peak_slip_ratio_is_consistent_across_nominal_loads() {
                 "{id} nominal={nominal}: peak*Cx/phi_peak 应为 1"
             );
             // 印迹半长在名义载荷处等于 a0；μ 在名义载荷处等于 μ_peak。
-            assert!(
-                (t.contact_half_length_at(nominal) - t.contact_half_length_m).abs() < 1e-6
-            );
+            assert!((t.contact_half_length_at(nominal) - t.contact_half_length_m).abs() < 1e-6);
             assert!((t.mu_for_load(nominal) - profile.mu_peak).abs() < 1e-6);
             // 侧向峰值滑移本身的基准：饱和侧向力应为有限正值（形状/μ
             // 归一化不随 nominal 漂移由上面的 contact/mu 检查覆盖）。
@@ -332,7 +337,11 @@ fn negative_camber_raises_and_positive_camber_lowers_lateral_mu() {
     for camber in [-0.05, 0.05] {
         let f = t.force_from_normalized_slip(1e3, 1e6, fz, 1.0, camber);
         let mu = t.mu_for_load(fz);
-        let lat_mu = t.force_from_normalized_slip(0.0, 1e6, fz, 1.0, camber).fy.abs() / (mu * fz);
+        let lat_mu = t
+            .force_from_normalized_slip(0.0, 1e6, fz, 1.0, camber)
+            .fy
+            .abs()
+            / (mu * fz);
         let r = (f.fx / (mu * fz)).hypot(f.fy / (mu * fz * lat_mu));
         assert!(
             r <= 1.0 + 1e-4,
@@ -342,9 +351,15 @@ fn negative_camber_raises_and_positive_camber_lowers_lateral_mu() {
         );
         assert!(f.fx.is_finite() && f.fy.is_finite());
     }
-    let neg_clip = t.force_from_normalized_slip(0.0, 1e6, fz, 1.0, -0.05).fy.abs();
+    let neg_clip = t
+        .force_from_normalized_slip(0.0, 1e6, fz, 1.0, -0.05)
+        .fy
+        .abs();
     let zero_clip = z_zero;
-    let pos_clip = t.force_from_normalized_slip(0.0, 1e6, fz, 1.0, 0.05).fy.abs();
+    let pos_clip = t
+        .force_from_normalized_slip(0.0, 1e6, fz, 1.0, 0.05)
+        .fy
+        .abs();
     assert!(
         neg_clip > zero_clip && zero_clip > pos_clip,
         "camber 裁剪上限应体现正/负差异: {neg_clip}/{zero_clip}/{pos_clip}"

@@ -20,7 +20,13 @@ fn wall_aware_centerline_passes_the_old_bridge_pin() {
     let wheel = root.wheel_geometry("45gt").ok().flatten();
     let dims = root.body_dims("45gt").ok().flatten();
     let axle_z = root.axle_z_positions("45gt").ok().flatten();
-    let mut vehicle = Vehicle::with_wheel_and_body(&car, wheel, dims.map(|d| d.0), axle_z, dims);
+    let mut vehicle = rd3_core::support::vehicle_with_wheel_and_body(
+        &car,
+        wheel,
+        dims.map(|d| d.0),
+        axle_z,
+        dims,
+    );
     // 自动驾驶循迹测试与 TC 默认值无关：显式开启 TC，保持原先的动力学工况。
     vehicle.set_traction_control(true);
     let mut session = DriveSession::start(vehicle, &track).expect("wall-aware centerline");

@@ -28,9 +28,26 @@ Run the repository-owned launcher (it resolves the checkout from its own locatio
 ./scripts/run-rd3.sh
 ```
 
-`./scripts/link-assets.sh /path/to/rd3` creates `assets/rd3/baked` and `assets/rd3/decompiled` symlinks; it does not copy or modify source data. The trees are large (about 2.1 GiB and 2.2 GiB here), so they are deliberately not versioned. See [`assets/README.md`](assets/README.md). To override individual paths, set `RD3_ASSETS`, `RD3_RENDER_ASSETS`, or `RBFX_CORE_DATA` before running the launcher.
+`./scripts/link-assets.sh /path/to/rd3` creates `assets/rd3/baked` and `assets/rd3/decompiled` symlinks; it does not copy or modify source data. The trees are large (about 2.1 GiB and 2.2 GiB here), so they are deliberately not versioned. See [`assets/README.md`](assets/README.md).
 
-`./scripts/run-rd3.sh` also supports three debug aids for automated runs: `RD3_AUTOSTART=1` skips the title screen, `RD3_AUTOPILOT=1` lets the Rust core's autopilot drive (useful for screenshot/soak testing without keyboard input), and `RD3_CAR=<carId>` preselects one of the manifest-listed cars (for example `RD3_CAR=hnsx`). All are optional; normal play is unaffected. The title screen includes a car selector for the full render manifest car list; the selection applies to both practice and race modes. The prototype currently uses Donington (`don1/rai`) and defaults to the 45gt car. The title screen starts a session; during play, **Esc** pauses, and the pause panel offers continue, restart session, return to the menu, or quit. Driving keys: **W** throttle, **S** brake, **A/D** steer, **Q/E** gear shift, **C** cycles Chase/Close/Far camera presets, and holding **B** looks backward.
+The app's default simulation root is `packs/rd3/`, a converted vehicle-data pack containing cars and tracks without GLBs/textures. Regenerate it from the baked tree with:
+
+```sh
+cargo run --release -p rd3-vehicle-data --bin rd3_pack_export -- --assets assets/rd3/baked --out packs/rd3
+```
+
+Visual manifests, textures and GLBs still come from `assets/rd3/decompiled` (set `RD3_RENDER_ASSETS` to override). `RD3_ASSETS` may point at an asset pack directory (`pack.toml`, e.g. `packs/rd3`), an ordered layered pack list, or, for the legacy path, a `baked/` tree; in the latter case `decompiled/` is used as the sibling render root. Use `RBFX_CORE_DATA` to override the engine data directory.
+
+Layered pack lists use the platform path separator (`:` on Unix, `;` on Windows); layers are searched in order for cars, pack models and tracks. A car-only Assetto Corsa pack can therefore be layered over the base pack that provides the track and AI cars:
+
+```sh
+RD3_ASSETS="$PWD/packs/asw_er_domaltazor:$PWD/packs/rd3" \
+RD3_CAR=er_domaltazor ./scripts/run-rd3.sh
+```
+
+`packs/asw_er_domaltazor` intentionally contains only `er_domaltazor`; `packs/rd3` supplies `don1_rai` and the fixed AI vehicles. A single car-only pack cannot start a track session by itself.
+
+`./scripts/run-rd3.sh` also supports three debug aids for automated runs: `RD3_AUTOSTART=1` skips the title screen, `RD3_AUTOPILOT=1` lets the Rust core's autopilot drive (useful for screenshot/soak testing without keyboard input), and `RD3_CAR=<carId>` preselects a render-manifest or pack-provided car ID (for example `RD3_CAR=hnsx`, or `RD3_CAR=er_domaltazor` with the layered AC pack). All are optional; normal play is unaffected. The title-screen selector is the union of render-manifest cars and layered pack cars that provide `model.glb`; the selection applies to both practice and race modes. The prototype currently uses Donington (`don1/rai`) and defaults to the 45gt car. The title screen starts a session; during play, **Esc** pauses, and the pause panel offers continue, restart session, return to the menu, or quit. Driving keys: **W** throttle, **S** brake, **A/D** steer, **Q/E** gear shift, **C** cycles Chase/Close/Far camera presets, and holding **B** looks backward.
 
 ### Driving devices and steering
 
@@ -62,10 +79,10 @@ The C++ physics work is currently an **experimental subsystem port**, not the ap
 
 ## Current slice / limits
 
-- The app resolves the selected Donington track's chunks and the selected car model from the original root/track manifests, then loads the listed GLBs through rbfx's `GLTFImporter`. The title-screen selector offers every manifest-listed car and keeps the chosen ID for practice and race sessions. For the car, it uses the original core's wheel-primitive partition, restores per-primitive transforms from `cars/parts.json`, and gives the four wheel groups separate nodes driven by steering/spin/compression snapshots. It drives the existing Rust `DriveSession` via the versioned C ABI. The asset trees stay separate and retain their relative directories; resource roots are not flattened. The core remains the only vehicle-physics implementation.
-- rbfx's importer in the pinned revision rejects the project's baked KTX2 image URI extension. Runtime rendering therefore uses the original **decompiled PNG** GLBs/textures. This only reads existing assets and writes no derived files into the source project. The Rust core can independently continue to use `baked/`.
+- The app resolves simulation data from the converted asset pack (`pack.toml`; legacy `baked/manifest.json` is still supported), while rendering resolves the selected Donington track chunks and selected car model from the decompiled root/track manifests and loads the listed GLBs through rbfx's `GLTFImporter`. The title-screen selector offers the union of render manifest-listed cars and layered pack cars that provide `model.glb`, and keeps the chosen ID for practice and race sessions. Legacy RD3 GLBs still use the original core's wheel-primitive partition, restore per-primitive transforms from `cars/parts.json`, and drive four wheel groups from steering/spin/compression snapshots. Converted AC pack cars are imported directly from `cars/<id>/model.glb`; the named `WHEEL_LF/RF/LR/RR` nodes are reparented to wheel pivots and driven by the same snapshot fields. It drives the existing Rust `DriveSession` via the versioned C ABI. The asset trees stay separate and retain their relative directories; resource roots are not flattened. The core remains the only vehicle-physics implementation.
+- rbfx's importer in the pinned revision rejects the project's baked KTX2 image URI extension. Runtime rendering therefore uses the original **decompiled PNG** GLBs/textures. This only reads existing assets and writes no derived files into the source project. The Rust core can independently use the converted pack or legacy `baked/`.
 - Track import follows the original special handling: each chunk keeps its manifest identity, and large ground overlays (`dirt*`, `cam_fls*` materials — the misplaced dirt/finish-line patches) are stripped by default like the original merge-stage skip; set `RD3_GROUND_OVERLAYS=1` to restore them (equivalent of the original `--ground-overlays`).
-- Import is synchronous at startup. The app resolves and loads all 31 chunks declared by the Donington track manifest, including the special chunks; distance-based streaming, surface/material corrections and robust large-scene loading are still outstanding. Car primitive splitting and wheel transforms are in place, but original material/effect conversion is still missing and the rendered car appearance remains incorrect.
+- Import is synchronous at startup. The app resolves and loads all 31 chunks declared by the Donington track manifest, including the special chunks; distance-based streaming, surface/material corrections and robust large-scene loading are still outstanding. Legacy RD3 car primitive splitting and wheel transforms are in place, while original RD3 material/effect conversion remains incomplete on that path. The AC pack path imports a self-contained converted GLB with its own materials and textures plus named wheel nodes; startup logs confirm wheel centers and the CG/model offset, but final interactive visual orientation and appearance still need acceptance.
 - Linux OpenGL was run on Intel UHD 630/Mesa; the engine build includes Linux Vulkan, but Vulkan runtime has not been acceptance-tested here.
 - Xmake's `rbfx-build` builds the SDK and upstream tools needed by the CMake export/install. The standalone Editor application is disabled because the current pinned upstream source fails to compile it with the installed GCC (`LightAccumulator.h` missing an `assert` declaration); this does not block the runtime app.
 

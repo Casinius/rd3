@@ -32,7 +32,7 @@ fn slick_vehicle() -> Vehicle {
         sim_mech: None,
         curve: None,
     };
-    let mut v = Vehicle::new(&car);
+    let mut v = rd3_core::support::vehicle(&car);
     v.place(Vec3::Y * v.params().cg_height_m, 0.0);
     v
 }
@@ -154,8 +154,18 @@ fn steady_force_is_speed_independent() {
             };
             let a = b.steady_force(inp);
             let c = b.force_from_normalized_slip(0.5, -0.2, fz, 1.0, 0.0);
-            assert!((a.fx - c.fx).abs() <= c.fx.abs().max(1.0) * 1e-3, "speed {speed}: {} vs {}", a.fx, c.fx);
-            assert!((a.fy - c.fy).abs() <= c.fy.abs().max(1.0) * 1e-3, "speed {speed}: {} vs {}", a.fy, c.fy);
+            assert!(
+                (a.fx - c.fx).abs() <= c.fx.abs().max(1.0) * 1e-3,
+                "speed {speed}: {} vs {}",
+                a.fx,
+                c.fx
+            );
+            assert!(
+                (a.fy - c.fy).abs() <= c.fy.abs().max(1.0) * 1e-3,
+                "speed {speed}: {} vs {}",
+                a.fy,
+                c.fy
+            );
         }
     }
 }
@@ -260,12 +270,24 @@ fn continuity_across_zero_v_long() {
         for _ in 0..500 {
             b.step_patch(&mut st, inp, DT);
         }
-        assert!(st.u[0].is_finite() && st.u[1].is_finite(), "speed {speed}: state NaN");
+        assert!(
+            st.u[0].is_finite() && st.u[1].is_finite(),
+            "speed {speed}: state NaN"
+        );
         assert!(b.step_patch(&mut st, inp, DT).force.fx.is_finite());
         if speed.abs() <= 1e-4 {
             // 低速极限：力由状态决定，仍有界
-            let f = b.force_from_normalized_slip(st.u[0] / b.relax_length_long(), st.u[1] / b.relax_length_lat(), fz, 1.0, 0.0);
-            assert!(f.fx.is_finite() && f.fy.is_finite() && f.phi <= 4.0 + 1e-3, "speed {speed}: {f:?}");
+            let f = b.force_from_normalized_slip(
+                st.u[0] / b.relax_length_long(),
+                st.u[1] / b.relax_length_lat(),
+                fz,
+                1.0,
+                0.0,
+            );
+            assert!(
+                f.fx.is_finite() && f.fy.is_finite() && f.phi <= 4.0 + 1e-3,
+                "speed {speed}: {f:?}"
+            );
         }
         prev_fx = st.u[0];
     }
@@ -369,17 +391,32 @@ fn static_lateral_deflection_at_zero_speed_yields_lateral_force_and_mz() {
     };
     let resp = b.step_patch(&mut st, TireInput { v_lat: -5.0, ..inp }, DT);
     assert!(st.u[1].abs() > 1e-5, "侧向挠度应建立: {:?}", st.u);
-    assert!(resp.force.fy.abs() > 1.0, "静止侧向挠度应产生侧向力: {:?}", resp.force);
-    assert!(resp.force.mz.abs() > 0.1, "静止侧向挠度应产生 Mz: {:?}", resp.force);
+    assert!(
+        resp.force.fy.abs() > 1.0,
+        "静止侧向挠度应产生侧向力: {:?}",
+        resp.force
+    );
+    assert!(
+        resp.force.mz.abs() > 0.1,
+        "静止侧向挠度应产生 Mz: {:?}",
+        resp.force
+    );
     // 零侧向挠度/滑移 → 零侧向力与零 Mz
     let mut st0 = TirePatchState::default();
     let r0 = b.step_patch(&mut st0, inp, DT);
-    assert!(r0.force.fy.abs() < 1e-6 && r0.force.mz.abs() < 1e-3, "{:?}", r0.force);
+    assert!(
+        r0.force.fy.abs() < 1e-6 && r0.force.mz.abs() < 1e-3,
+        "{:?}",
+        r0.force
+    );
     // 纯纵向滑移不应产生 Mz
     let mut st1 = TirePatchState::default();
     let r1 = b.step_patch(
         &mut st1,
-        TireInput { wheel_surface_speed: 0.005, ..inp },
+        TireInput {
+            wheel_surface_speed: 0.005,
+            ..inp
+        },
         DT,
     );
     assert!(r1.force.mz.abs() < 1e-6, "纯纵向不应有 Mz: {:?}", r1.force);
@@ -423,7 +460,11 @@ fn wheel_spin_implicit_update_stable_at_1khz() {
     );
 
     // 严重制动/起步：1 kHz 下不 NaN、不无限增长
-    for (label, brake, spin) in [("launch", 0.0, 1.5), ("brake", 1.0, 1.0), ("handbrake", 0.0, 0.0)] {
+    for (label, brake, spin) in [
+        ("launch", 0.0, 1.5),
+        ("brake", 1.0, 1.0),
+        ("handbrake", 0.0, 0.0),
+    ] {
         let mut vb = slick_vehicle();
         let mut sb = *vb.state();
         sb.velocity = Vec3::new(0.0, 0.0, SPEED);
@@ -434,12 +475,19 @@ fn wheel_spin_implicit_update_stable_at_1khz() {
         for _ in 0..1500 {
             vb.step(
                 &GROUND,
-                &VehicleInput { brake, handbrake: if label == "handbrake" { 1.0 } else { 0.0 }, ..Default::default() },
+                &VehicleInput {
+                    brake,
+                    handbrake: if label == "handbrake" { 1.0 } else { 0.0 },
+                    ..Default::default()
+                },
                 DT,
             );
             for w in vb.state().wheels.iter() {
                 assert!(w.spin_vel.is_finite(), "{label}: spin NaN");
-                assert!(w.force_long_n.is_finite() && w.force_lat_n.is_finite(), "{label}: force NaN");
+                assert!(
+                    w.force_long_n.is_finite() && w.force_lat_n.is_finite(),
+                    "{label}: force NaN"
+                );
             }
         }
     }
@@ -456,7 +504,11 @@ fn camber_consistency() {
     assert!((a.fy + c.fy).abs() < a.fy.abs().max(1.0) * 1e-3);
     assert!((a.mz + c.mz).abs() < 1e-3);
     // 负 camber 抬高侧向峰值，正 camber 降低
-    let fy_cam = |camber: f32| b.force_from_normalized_slip(0.0, 1e6, fz, 1.0, camber).fy.abs();
+    let fy_cam = |camber: f32| {
+        b.force_from_normalized_slip(0.0, 1e6, fz, 1.0, camber)
+            .fy
+            .abs()
+    };
     assert!(fy_cam(-0.05) > fy_cam(0.0) && fy_cam(0.0) > fy_cam(0.05));
     // step_patch 与 force_from_normalized_slip 一致
     for camber in [-0.05, 0.0, 0.05] {
@@ -524,7 +576,10 @@ fn light_load_keeps_load_sensitivity() {
         "轻载侧向峰值 {best:.3}（Fz={best_fz:.1}），应≈{expected:.3}"
     );
     let nominal_lat_peak = v.brush().profile.mu_peak * v.brush().profile.lat_mu_scale;
-    assert!(best > nominal_lat_peak, "轻载峰值 {best:.3} 不应被压回名义 {nominal_lat_peak:.3}");
+    assert!(
+        best > nominal_lat_peak,
+        "轻载峰值 {best:.3} 不应被压回名义 {nominal_lat_peak:.3}"
+    );
 }
 
 #[test]
@@ -546,7 +601,9 @@ fn combined_slip_stays_inside_friction_ellipse() {
         for sx in [0.02, 0.1, 0.5, 2.0] {
             for sy in [0.02, 0.1, 0.5, 2.0] {
                 for camber in [-0.05, 0.0, 0.05] {
-                    let f = v.brush().force_from_normalized_slip(sx, sy, fz, 1.0, camber);
+                    let f = v
+                        .brush()
+                        .force_from_normalized_slip(sx, sy, fz, 1.0, camber);
                     // clamp 前力只在椭圆内；纯纵向/纯侧向极值即上限
                     // camber 无 thrust 的椭圆上限：camber=0 的 lat 上限 × camber 增益
                     let _ = camber;
@@ -608,12 +665,27 @@ fn vehicle_turn_slip_moment_opposes_yaw() {
             }
             s.angular_velocity = Vec3::Y * yaw;
             *v.state_mut() = s;
-            v.step(&GROUND, &VehicleInput { steer, ..Default::default() }, DT);
+            v.step(
+                &GROUND,
+                &VehicleInput {
+                    steer,
+                    ..Default::default()
+                },
+                DT,
+            );
             for (i, w) in v.state().wheels.iter().enumerate() {
                 if yaw == 0.0 {
-                    assert!(w.turn_mz_nm.abs() < 1e-3, "steer {steer}, wheel {i}: {}", w.turn_mz_nm);
+                    assert!(
+                        w.turn_mz_nm.abs() < 1e-3,
+                        "steer {steer}, wheel {i}: {}",
+                        w.turn_mz_nm
+                    );
                 } else {
-                    assert!(w.turn_mz_nm * yaw < 0.0, "steer {steer}, wheel {i}, yaw {yaw}: {}", w.turn_mz_nm);
+                    assert!(
+                        w.turn_mz_nm * yaw < 0.0,
+                        "steer {steer}, wheel {i}, yaw {yaw}: {}",
+                        w.turn_mz_nm
+                    );
                 }
                 assert!(w.turn_mz_nm.is_finite());
                 assert!(w.tire_mz_nm.is_finite());
@@ -628,9 +700,15 @@ fn wheel_slices_sum_to_total_load() {
     let (fz, ..) = rig(&mut v, 2.0, 300);
     let w = v.state().wheels[0];
     let sum: f32 = w.slices.iter().map(|s| s.load_n).sum();
-    assert!((sum - fz).abs() < fz.max(1.0) * 1e-4, "截面载荷和 {sum} vs 总载荷 {fz}");
+    assert!(
+        (sum - fz).abs() < fz.max(1.0) * 1e-4,
+        "截面载荷和 {sum} vs 总载荷 {fz}"
+    );
     assert!((w.applied_normal_n - w.load_n).abs() < 1e-2);
-    assert_eq!(w.slices.iter().filter(|s| s.load_n > 0.0).count(), w.contact_samples as usize);
+    assert_eq!(
+        w.slices.iter().filter(|s| s.load_n > 0.0).count(),
+        w.contact_samples as usize
+    );
     let half = v.params().wheel_width(0) * 0.5;
     assert!(w.slices.iter().all(|s| s.offset_m.abs() <= half + 1e-6));
 }
@@ -640,7 +718,12 @@ fn per_slice_tire_mz_opposes_lateral_force() {
     let mut v = slick_vehicle();
     rig(&mut v, 3.0, 300);
     let w = v.state().wheels[0];
-    assert!(w.tire_mz_nm * w.force_lat_n < 0.0, "总 Mz {} 应与 Fy {} 反号", w.tire_mz_nm, w.force_lat_n);
+    assert!(
+        w.tire_mz_nm * w.force_lat_n < 0.0,
+        "总 Mz {} 应与 Fy {} 反号",
+        w.tire_mz_nm,
+        w.force_lat_n
+    );
     assert!(w.tire_mz_nm.abs() > 0.1, "拖距力矩过小: {}", w.tire_mz_nm);
 }
 
@@ -655,7 +738,11 @@ impl SurfaceProbe for HalfContact {
 
     fn wheel_contact(&self, patch: &mut DiscPatch, _scratch: &mut Vec<u32>) {
         patch.triangle(
-            [Vec3::new(-2.0, 0.0, -3.0), Vec3::new(self.edge, 0.0, -3.0), Vec3::new(self.edge, 0.0, 3.0)],
+            [
+                Vec3::new(-2.0, 0.0, -3.0),
+                Vec3::new(self.edge, 0.0, -3.0),
+                Vec3::new(self.edge, 0.0, 3.0),
+            ],
             0,
         );
     }
@@ -668,8 +755,15 @@ fn partial_contact_mixes_loaded_and_empty_slices() {
     v.step(&HalfContact { edge }, &Default::default(), DT);
     let w = v.state().wheels[0];
     assert!(w.load_n > 0.0, "半边接地应仍有载荷");
-    assert!((1..5).contains(&(w.contact_samples as usize)), "应只有部分截面接地，实际 {}", w.contact_samples);
-    assert!(w.slices.iter().any(|s| s.load_n == 0.0), "悬空截面应保持零载荷");
+    assert!(
+        (1..5).contains(&(w.contact_samples as usize)),
+        "应只有部分截面接地，实际 {}",
+        w.contact_samples
+    );
+    assert!(
+        w.slices.iter().any(|s| s.load_n == 0.0),
+        "悬空截面应保持零载荷"
+    );
     assert!(w.force_lat_n.is_finite() && w.tire_mz_nm.is_finite());
 }
 
@@ -722,8 +816,12 @@ fn prototype_tire_only_applies_to_real_assets() {
     let root = AssetRoot::from_env();
     let real_car = root.car("45gt").expect("45gt asset");
     assert!(real_car.curve.is_some(), "真实资产应带 engine curve");
-    let real = rd3_core::sim::Vehicle::new(&real_car);
-    assert!((real.brush().profile.mu_peak - 0.95).abs() < 1e-6, "真实 45gt 应使用原型 μ=0.95，实际 {}", real.brush().profile.mu_peak);
+    let real = rd3_core::support::vehicle(&real_car);
+    assert!(
+        (real.brush().profile.mu_peak - 0.95).abs() < 1e-6,
+        "真实 45gt 应使用原型 μ=0.95，实际 {}",
+        real.brush().profile.mu_peak
+    );
 
     let synthetic = CarData {
         car_id: "45gt".into(),
@@ -736,6 +834,10 @@ fn prototype_tire_only_applies_to_real_assets() {
         sim_mech: None,
         curve: None,
     };
-    let v = rd3_core::sim::Vehicle::new(&synthetic);
-    assert!((v.brush().profile.mu_peak - 1.85).abs() < 1e-6, "合成 45gt 应保持 Slick μ=1.85，实际 {}", v.brush().profile.mu_peak);
+    let v = rd3_core::support::vehicle(&synthetic);
+    assert!(
+        (v.brush().profile.mu_peak - 1.85).abs() < 1e-6,
+        "合成 45gt 应保持 Slick μ=1.85，实际 {}",
+        v.brush().profile.mu_peak
+    );
 }

@@ -203,7 +203,7 @@ fn car_params_use_prototype_or_asset_torque() {
             .filter(|t| t.is_finite() && *t > 0.0)
             .or(asset_torque)
             .unwrap_or(320.0);
-        let params = CarParams::from_car(&car);
+        let params = rd3_core::support::params_from_car(&car);
         assert!(
             (params.peak_torque_nm - expected).abs() < 1e-3,
             "{}: peak_torque_nm={}，资产期望={expected}",
@@ -225,7 +225,8 @@ fn wheel_axles_straddle_cg_for_full_fleet() {
         let wheel = root.wheel_geometry(&entry.car_id).ok().flatten();
         let dims = root.body_dims(&entry.car_id).ok().flatten();
         let axle_z = root.axle_z_positions(&entry.car_id).ok().flatten();
-        let p = CarParams::from_car_full(&car, wheel, dims.map(|d| d.0), axle_z, dims);
+        let p =
+            rd3_core::support::resolve_vehicle_spec(&car, wheel, dims.map(|d| d.0), axle_z, dims);
         assert!(
             p.wheel_positions[0].z > 0.0 && p.wheel_positions[2].z < 0.0,
             "{}: 前轴 z={} 后轴 z={}（后轴不应在质心前方）",

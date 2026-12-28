@@ -405,7 +405,7 @@ fn slick_vehicle() -> Vehicle {
         sim_mech: None,
         curve: None,
     };
-    let mut v = Vehicle::new(&car);
+    let mut v = rd3_core::support::vehicle(&car);
     v.place(Vec3::Y * v.params().cg_height_m, 0.0);
     v
 }

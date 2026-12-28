@@ -13,7 +13,7 @@ fn car_drives_on_real_track() {
     let track = root.track("uk11/rai").expect("uk11/rai");
     let car = root.car("45gt").expect("45gt");
     let wheel = root.wheel_geometry("45gt").expect("glb");
-    let mut v = Vehicle::with_wheel(&car, wheel);
+    let mut v = rd3_core::support::vehicle_with_wheel(&car, wheel);
 
     // 起跑点选择：要一块朝上的 TARMAC，且**周围 6 m 内仍是 TARMAC**，
     // 否则一起步就冲出路面掉进草地（uk11/rai 的 TARMAC 只占 16%）。
@@ -135,7 +135,7 @@ fn car_can_turn_on_real_track() {
     let root = AssetRoot::from_env();
     let car = root.car("45gt").expect("45gt");
     let wheel = root.wheel_geometry("45gt").expect("glb");
-    let mut v = Vehicle::with_wheel(&car, wheel);
+    let mut v = rd3_core::support::vehicle_with_wheel(&car, wheel);
 
     // 用真实资产造的车 + 平坦地面（等效 TARMAC）
     let track = rd3_core::sim::FlatGround {

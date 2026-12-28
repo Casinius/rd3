@@ -15,7 +15,20 @@ typedef struct Rd3SteeringInfo {
     float wheelbase_m, front_track_m;
 } Rd3SteeringInfo;
 uintptr_t rd3_steering_info_size(void);
+/* root may be an asset pack (pack.toml), a layered pack list separated by ':'
+   (Unix) or ';' (Windows), or a legacy baked/ tree. */
 int32_t rd3_car_steering_info(const char *root, const char *car_id, Rd3SteeringInfo *out);
+/* Report whether the pack layers declare the IDs: 1 present, 0 absent, <0 error.
+   Track and car may come from different layers. */
+int32_t rd3_pack_has(const char *root, const char *track_id, const char *car_id);
+/* Resolve an optional per-car model.glb path from pack layers:
+   1 found, 0 no layer declares a model, <0 error. */
+int32_t rd3_pack_car_model(const char *root, const char *car_id, char *out, uintptr_t capacity);
+/* Vertical offset between the pack car's model origin and simulation CG:
+   1 found, 0 no layer declares the car, <0 error. */
+int32_t rd3_pack_car_body_drop(const char *root, const char *car_id, float *out);
+/* Newline-separated car IDs declared by pack layers; returns bytes written (<0 error). */
+int32_t rd3_pack_car_ids(const char *root, char *out, uintptr_t capacity);
 typedef struct Rd3Input {
     float throttle, brake, steer, handbrake;
     uint32_t shift_up, shift_down;
@@ -67,6 +80,8 @@ typedef struct Rd3RaceSnapshot {
     Rd3RacerSnapshot cars[RD3_RACE_CARS];
 } Rd3RaceSnapshot;
 
+/* root may be an asset pack (track ID e.g. "don1_rai"), layered pack list,
+   or a legacy baked/ tree (track key e.g. "don1/rai"). */
 Rd3Race *rd3_race_create(const char *root, const char *track, uint32_t laps);
 /* Same as rd3_race_create, with a manifest car ID (e.g. "ecir") in the
    player grid slot instead of the default "45gt". */
@@ -84,13 +99,15 @@ uint32_t rd3_abi_version(void);
 uintptr_t rd3_snapshot_size(void);
 /* Text is borrowed and valid until next failing call on this thread. */
 const char *rd3_last_error(void);
-/* root points at baked/; track key, e.g. "don1/rai"; car key, e.g. "45gt". */
+/* root may be an asset pack (track ID e.g. "don1_rai"), layered pack list,
+   or a legacy baked/ tree (track key e.g. "don1/rai"); car key, e.g. "45gt". */
 Rd3Session *rd3_create(const char *root, const char *track, const char *car);
 int32_t rd3_snapshot(const Rd3Session *session, Rd3Snapshot *out);
 /* mode: 0 manual, 1 autopilot. dt must be finite in [0, 0.25]. */
 int32_t rd3_step(Rd3Session *session, float dt, uint32_t mode,
     const Rd3Input *input, Rd3Snapshot *out);
-/* Resolve the canonical GLB primitive partition from AssetRoot::wheel_split. */
+/* Resolve the canonical GLB primitive partition from AssetRoot::wheel_split.
+   root must be a legacy asset tree (e.g. decompiled/); packs use model.glb. */
 uintptr_t rd3_car_model_layout_size(void);
 int32_t rd3_car_model_layout(const char *root, const char *car_id, Rd3CarModelLayout *out);
 void rd3_destroy(Rd3Session *session);

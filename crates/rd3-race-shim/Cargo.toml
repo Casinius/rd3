@@ -1,0 +1,11 @@
+[package]
+name = "rd3-race-shim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RD3 racing layer: centerline, autopilot, lap timing and race sessions, generic over a minimal SimVehicle contract."
+
+[dependencies]
+rd3-sim = { path = "../rd3-sim" }
+rd3-vehicle-data = { path = "../rd3-vehicle-data" }
+glam.workspace = true

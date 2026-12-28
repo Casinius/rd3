@@ -88,6 +88,7 @@ checksum = "37bfe73dc8ec21f54d181e5a60554327ec3f1c600c455a75ccbfc65d2106a6c4"
 dependencies = [
  "approx",
  "libm",
+ "serde_core",
 ]
 
 [[package]]
@@ -273,6 +274,40 @@ version = "0.1.0"
 dependencies = [
  "glam",
  "parry3d",
+ "rd3-race-shim",
+ "rd3-sim",
+ "rd3-vehicle-data",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
+name = "rd3-race-shim"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "rd3-sim",
+ "rd3-vehicle-data",
+]
+
+[[package]]
+name = "rd3-sim"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "parry3d",
+ "serde",
+]
+
+[[package]]
+name = "rd3-vehicle-data"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "parry3d",
+ "rd3-sim",
  "serde",
  "serde_json",
  "thiserror",

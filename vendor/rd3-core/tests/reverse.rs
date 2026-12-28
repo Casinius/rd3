@@ -37,7 +37,7 @@ fn reverse_gear_moves_car_backwards_and_returns_to_first() {
         height: 0.0,
         surface: 0,
     };
-    let mut vehicle = Vehicle::new(&test_car());
+    let mut vehicle = rd3_core::support::vehicle(&test_car());
     let height = vehicle.params().cg_height_m + 0.02;
     vehicle.place(Vec3::new(0.0, height, 0.0), 0.0);
     for _ in 0..800 {

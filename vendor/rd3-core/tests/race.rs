@@ -4,9 +4,7 @@ use glam::Vec3;
 use rd3_core::{
     assets::{CarData, Mech, MechFile},
     centerline::Centerline,
-    racing::{
-        DriveSession, DriverProfile, RaceConfig, RaceField, RacePhase, Racer,
-    },
+    racing::{DriveSession, DriverProfile, RaceConfig, RaceField, RacePhase, Racer},
     sim::{FlatGround, Vehicle, VehicleInput},
 };
 
@@ -44,7 +42,7 @@ fn square_line() -> Centerline {
 fn racer(name: &str, pace: f32, offset: f32) -> Racer {
     let line = square_line();
     let (p, tangent) = line.point_at(0.0);
-    let mut vehicle = Vehicle::new(&test_car());
+    let mut vehicle = rd3_core::support::vehicle(&test_car());
     // AI 全油门完赛测试与 TC 默认值无关：合成车没有 vehicles.toml 条目，
     // 这里显式开启 TC，避免把“默认关闭 TC”当成赛道完成能力回归。
     vehicle.set_traction_control(true);
@@ -159,10 +157,7 @@ fn race_finishes_on_a_synthetic_circuit() {
             break;
         }
     }
-    assert!(
-        finished,
-        "两辆 AI 在 400 m 方块赛道上 120 s 内应跑完 1 圈"
-    );
+    assert!(finished, "两辆 AI 在 400 m 方块赛道上 120 s 内应跑完 1 圈");
     for s in field.standings() {
         assert!(s.finished, "{} 应已完赛", s.name);
         assert_eq!(s.laps, 1);

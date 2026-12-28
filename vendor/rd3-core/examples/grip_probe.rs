@@ -18,7 +18,7 @@ fn build(root: &AssetRoot, id: &str) -> Vehicle {
     let wheel = root.wheel_geometry(id).expect("wheel geometry");
     let dims = root.body_dims(id).ok().flatten();
     let axles = root.axle_z_positions(id).ok().flatten();
-    Vehicle::with_wheel_and_body(&car, wheel, dims.map(|d| d.0), axles, dims)
+    rd3_core::support::vehicle_with_wheel_and_body(&car, wheel, dims.map(|d| d.0), axles, dims)
 }
 
 // Clamp the test rig at the same position, speed and spin for each millisecond.

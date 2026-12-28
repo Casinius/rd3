@@ -4,8 +4,8 @@ use rd3_core::{
     assets::{AssetRoot, CarData, Mech, MechFile},
     geom::Hit,
     sim::{
-        DiscPatch, FlatGround, SurfaceProbe, Vehicle,
-        suspension::{Geometry, spring::Linear},
+        DiscPatch, FlatGround, SurfaceProbe, Vehicle, VehicleInput,
+        suspension::{AxleKinematics, Geometry, SuspensionTier, spring::Linear},
     },
 };
 use std::{cell::Cell, sync::Arc};
@@ -27,7 +27,7 @@ fn vehicle() -> Vehicle {
         sim_mech: None,
         curve: None,
     };
-    let mut v = Vehicle::new(&car);
+    let mut v = rd3_core::support::vehicle(&car);
     v.place(Vec3::Y * v.params().cg_height_m, 0.0);
     v
 }
@@ -38,12 +38,15 @@ fn known_honda_topology_overrides_class_prior() {
         let car = CarData {
             car_id: id.into(),
             mech: MechFile {
-                named: Mech { mass_kg: Some(1300.0), ..Default::default() },
+                named: Mech {
+                    mass_kg: Some(1300.0),
+                    ..Default::default()
+                },
             },
             sim_mech: None,
             curve: None,
         };
-        let v = Vehicle::new(&car);
+        let v = rd3_core::support::vehicle(&car);
         let kinds = v.params().axles.each_ref().map(|a| a.linkage.kind);
         if id == "test" {
             assert_eq!(kinds, [Geometry::MacPherson, Geometry::MultiLink]);
@@ -65,12 +68,15 @@ fn hc06_keeps_macpherson_front_and_reverts_rear_to_double_wishbone() {
     let car = CarData {
         car_id: "hc06".into(),
         mech: MechFile {
-            named: Mech { mass_kg: Some(1270.0), ..Default::default() },
+            named: Mech {
+                mass_kg: Some(1270.0),
+                ..Default::default()
+            },
         },
         sim_mech: None,
         curve: None,
     };
-    let v = Vehicle::new(&car);
+    let v = rd3_core::support::vehicle(&car);
     let kinds = v.params().axles.each_ref().map(|a| a.linkage.kind);
     assert_eq!(kinds, [Geometry::MacPherson, Geometry::DoubleWishbone]);
 }
@@ -83,12 +89,15 @@ fn doff_pajero_replaces_solid_axle_prior_with_independent() {
     let car = CarData {
         car_id: "doff".into(),
         mech: MechFile {
-            named: Mech { mass_kg: Some(1970.0), ..Default::default() },
+            named: Mech {
+                mass_kg: Some(1970.0),
+                ..Default::default()
+            },
         },
         sim_mech: None,
         curve: None,
     };
-    let v = Vehicle::new(&car);
+    let v = rd3_core::support::vehicle(&car);
     let p = v.params();
     let kinds = p.axles.each_ref().map(|a| a.linkage.kind);
     assert_eq!(kinds, [Geometry::DoubleWishbone, Geometry::MultiLink]);
@@ -102,12 +111,15 @@ fn jtra_msv3_multilink_overrides_class_prior() {
     let car = CarData {
         car_id: "jtra".into(),
         mech: MechFile {
-            named: Mech { mass_kg: Some(1520.0), ..Default::default() },
+            named: Mech {
+                mass_kg: Some(1520.0),
+                ..Default::default()
+            },
         },
         sim_mech: None,
         curve: None,
     };
-    let v = Vehicle::new(&car);
+    let v = rd3_core::support::vehicle(&car);
     let p = v.params();
     let kinds = p.axles.each_ref().map(|a| a.linkage.kind);
     assert_eq!(kinds, [Geometry::MultiLink, Geometry::MultiLink]);
@@ -121,6 +133,9 @@ fn axle_roll_heave_and_motion_ratio() {
     let a = v.suspension_mut(0);
     a.spring = Arc::new(Linear { rate: 40000.0 });
     a.motion_ratio = 0.5;
+    // Pure spring-law check uses q=0.02 as a small displacement; normalize sag
+    // so the physical travel limits (relative-static stops) contain q=0.02.
+    a.static_sag_m = 0.0;
     let roll = [0.02, -0.02];
     let still = [0.0; 2];
     // `q` 从**完全伸展**量起，静平衡落在 `static_sag_m`：`forces()` 里弹簧
@@ -202,9 +217,13 @@ fn droop_never_pulls_on_ground_and_landing_respects_limits() {
         }
         if step == 300 {
             // 腾空时悬挂越过静平衡向**伸展**方向走，即压缩量小于静态下沉量。
-            assert!(v.state().wheels.iter().enumerate().all(|(i, w)| {
-                w.compression_m < v.params().axles[i / 2].static_sag_m
-            }));
+            assert!(
+                v.state()
+                    .wheels
+                    .iter()
+                    .enumerate()
+                    .all(|(i, w)| { w.compression_m < v.params().axles[i / 2].static_sag_m })
+            );
             assert!((v.state().velocity.y + 9.81 * 0.3).abs() < 0.01);
         }
     }
@@ -218,7 +237,13 @@ fn fleet_static_corner_weights_with_asymmetric_axles() {
         let id = &entry.car_id;
         let car = root.car(id).unwrap();
         let wheel = root.wheel_geometry(id).unwrap();
-        let mut v = Vehicle::with_wheel_and_body(&car, wheel, None, Some((1.2, -1.5)), None);
+        let mut v = rd3_core::support::vehicle_with_wheel_and_body(
+            &car,
+            wheel,
+            None,
+            Some((1.2, -1.5)),
+            None,
+        );
         let mass = v.params().mass_kg;
         let height = v.params().cg_height_m;
         v.place(Vec3::Y * height, 0.0);
@@ -274,7 +299,7 @@ fn camber_gain_prior_is_topology_based_and_compression_adds_negative_camber() {
         sim_mech: None,
         curve: None,
     };
-    let v = Vehicle::new(&car);
+    let v = rd3_core::support::vehicle(&car);
     let p = v.params();
     assert!(
         (p.camber_gain(0) - 0.80).abs() < 1e-6,
@@ -292,14 +317,7 @@ fn camber_gain_prior_is_topology_based_and_compression_adds_negative_camber() {
 
     // 静态负 camber 两侧一致；压缩 0.04 m 后两侧都更负（顶部朝内）。
     let link = p.axles[0].linkage;
-    let camber_rad = |tilt: f32, wheel: usize| {
-        -tilt
-            * if wheel % 2 == 1 {
-                1.0
-            } else {
-                -1.0
-            }
-    };
+    let camber_rad = |tilt: f32, wheel: usize| -tilt * if wheel % 2 == 1 { 1.0 } else { -1.0 };
     for side in [-1.0f32, 1.0f32] {
         let wheel = if side < 0.0 { 0 } else { 1 };
         let ride = link.pose(side, 0.0, 0.0);
@@ -329,7 +347,7 @@ fn camber_gain_prior_is_topology_based_and_compression_adds_negative_camber() {
         sim_mech: None,
         curve: None,
     };
-    let vt = Vehicle::new(&touring);
+    let vt = rd3_core::support::vehicle(&touring);
     assert!((vt.params().camber_gain(0) - 0.55).abs() < 1e-6);
     assert!((vt.params().camber_gain(2) - 0.70 * 0.9).abs() < 1e-6);
 
@@ -344,7 +362,249 @@ fn camber_gain_prior_is_topology_based_and_compression_adds_negative_camber() {
         sim_mech: None,
         curve: None,
     };
-    let vh = Vehicle::new(&heavy);
+    let vh = rd3_core::support::vehicle(&heavy);
     assert_eq!(vh.params().camber_gain(0), 0.0);
     assert_eq!(vh.params().camber_gain(2), 0.0);
+}
+
+#[test]
+fn rigid_tier_has_no_travel_or_spring_force_but_drives_on_tires() {
+    let car = CarData {
+        car_id: "test".into(),
+        mech: MechFile {
+            named: Mech {
+                mass_kg: Some(1200.0),
+                ..Default::default()
+            },
+        },
+        sim_mech: None,
+        curve: None,
+    };
+    let mut v = rd3_core::support::vehicle(&car);
+    {
+        let p = v.params_mut();
+        let sag_f = p.axles[0].static_sag_m;
+        let sag_r = p.axles[1].static_sag_m;
+        for axle in p.axles.iter_mut() {
+            axle.kinematics = AxleKinematics::rigid(axle.linkage.camber);
+            axle.static_sag_m = 0.0;
+            axle.static_damper_deflection_m = 0.0;
+            axle.third = None;
+        }
+        // 去掉原线性化弹簧的自由长度余量：刚性轮固定在与原静态位相同的车身高度上。
+        for i in 0..4 {
+            p.susp_rest_len[i] -= if i < 2 { sag_f } else { sag_r };
+        }
+    }
+    activate(&mut v);
+    v.place(Vec3::Y * v.params().cg_height_m, 0.0);
+
+    // 直接检查 Axle：无行程、无弹簧力。
+    for axle in &v.params().axles {
+        assert_eq!(axle.limits(), (0.0, 0.0));
+        assert_eq!(axle.forces([0.06, -0.04], [0.3, -0.2], 8000.0), [0.0; 2]);
+    }
+
+    let mut moved = false;
+    for step in 0..2500 {
+        let input = VehicleInput {
+            throttle: 0.5,
+            ..Default::default()
+        };
+        v.step(&GROUND, &input, DT);
+        for w in v.state().wheels.iter() {
+            assert_eq!(w.compression_m, 0.0, "rigid tier must not travel");
+            assert_eq!(w.hub_offset_m, Vec3::ZERO);
+            assert!(w.load_n >= 0.0 && w.load_n.is_finite());
+        }
+        if step == 100 {
+            // 轮胎垂向柔度仍支撑车身：四轮接地且载荷非零。
+            assert!(
+                v.state()
+                    .wheels
+                    .iter()
+                    .all(|w| w.contact && w.load_n > 100.0)
+            );
+        }
+        if v.state().speed_mps > 2.0 {
+            moved = true;
+        }
+    }
+    assert!(
+        moved,
+        "rigid-tier car should still accelerate via tire contact"
+    );
+}
+
+#[test]
+fn resolver_derived_hardpoint_car_steps_and_rides_on_geometric_kinematics() {
+    let car = CarData {
+        car_id: "unit_hardpoint".into(),
+        mech: MechFile {
+            named: Mech {
+                mass_kg: Some(1200.0),
+                ..Default::default()
+            },
+        },
+        sim_mech: None,
+        curve: None,
+    };
+    let mut v = rd3_core::support::vehicle(&car);
+    let p = v.params();
+    for (axis, axle) in p.axles.iter().enumerate() {
+        assert_eq!(axle.tier(), SuspensionTier::Hardpoint, "axle {axis}");
+        assert!(matches!(axle.kinematics, AxleKinematics::Hardpoint(_)));
+        assert!(axle.degraded_reason.is_none());
+        assert!(axle.static_sag_m > 0.0);
+        let static_force = axle.forces([axle.static_sag_m; 2], [0.0; 2], 0.0);
+        assert!(static_force[0].is_finite());
+        assert!(
+            (static_force[0] / axle.preload_n - 1.0).abs() < 0.02,
+            "axle {axis} static force {} vs preload {}",
+            static_force[0],
+            axle.preload_n
+        );
+        // 运动比确实随行程变化（不是常量占位）。
+        let mr0 = axle.kinematics.motion_ratio(0.0);
+        let mrs = [
+            axle.kinematics.motion_ratio(-0.02),
+            axle.kinematics.motion_ratio(0.0),
+            axle.kinematics.motion_ratio(0.02),
+        ];
+        assert!(mrs.iter().all(|m| m.is_finite() && *m > 0.0));
+        assert!(
+            (mrs[2] - mrs[0]).abs() > 1e-4,
+            "motion ratio should vary: {mrs:?} mr0={mr0}"
+        );
+        // 限位与表格范围一致且默认车辆不越表。
+        let (lo, hi) = axle.limits();
+        let (rlo, rhi) = axle.travel_limits_rel_static();
+        assert!((lo - (axle.static_sag_m + rlo)).abs() < 1e-5);
+        assert!((hi - (axle.static_sag_m + rhi)).abs() < 1e-5);
+    }
+    assert!(
+        p.camber_front_rad.abs() < 1e-4,
+        "hardpoint design camber comes from geometry"
+    );
+    assert!(p.camber_rear_rad.abs() < 1e-4);
+    assert!(p.camber_gain(0).is_finite());
+    assert!(p.camber_gain(2).is_finite());
+    assert!(p.bump_steer_per_m.is_finite());
+    for a in 0..2 {
+        assert_eq!(
+            p.roll_center(a * 2),
+            p.axles[a].kinematics.roll_center_height()
+        );
+    }
+    let height = v.params().cg_height_m;
+    let mass = v.params().mass_kg;
+    v.place(Vec3::Y * height, 0.0);
+    v.state_mut().gear = 1;
+    for step in 0..1500 {
+        let input = VehicleInput {
+            throttle: if step > 500 { 0.35 } else { 0.0 },
+            ..Default::default()
+        };
+        v.step(&GROUND, &input, DT);
+        let st = v.state();
+        assert!(
+            st.position.is_finite()
+                && st.velocity.is_finite()
+                && st.angular_velocity.is_finite()
+                && st.rotation.is_finite(),
+            "hardpoint vehicle state diverged at step {step}"
+        );
+        assert!(st.wheels.iter().all(|w| {
+            w.compression_m.is_finite()
+                && w.hub_offset_m.is_finite()
+                && w.load_n.is_finite()
+                && w.load_n >= 0.0
+        }));
+    }
+    let st = v.state();
+    assert!(st.wheels.iter().all(|w| w.contact && w.load_n > 100.0));
+    let total: f32 = st.wheels.iter().map(|w| w.load_n).sum();
+    assert!(
+        (total / (mass * 9.81) - 1.0).abs() < 0.03,
+        "total load {total} vs weight {}",
+        mass * 9.81
+    );
+    assert!(
+        st.speed_mps > 1.0,
+        "hardpoint car should drive, speed={}",
+        st.speed_mps
+    );
+}
+
+#[test]
+fn resolver_derived_rigid_tier_car_has_no_travel_and_steps() {
+    let car = CarData {
+        car_id: "unit_rigid".into(),
+        mech: MechFile {
+            named: Mech {
+                mass_kg: Some(1200.0),
+                ..Default::default()
+            },
+        },
+        sim_mech: None,
+        curve: None,
+    };
+    let mut v = rd3_core::support::vehicle(&car);
+    for axle in &v.params().axles {
+        assert_eq!(axle.tier(), SuspensionTier::Rigid);
+        assert!(axle.is_rigid());
+        assert!(matches!(axle.kinematics, AxleKinematics::Rigid(_)));
+        assert_eq!(axle.static_sag_m, 0.0);
+        assert_eq!(axle.static_damper_deflection_m, 0.0);
+        assert_eq!(axle.limits(), (0.0, 0.0));
+        assert_eq!(axle.motion_ratio_at(0.03), 0.0);
+        assert!(axle.third.is_none());
+        assert_eq!(axle.forces([0.05, -0.05], [0.2, -0.1], 5000.0), [0.0; 2]);
+    }
+    assert_eq!(v.params().roll_center(0), 0.0);
+    assert_eq!(v.params().roll_center(2), 0.0);
+    let height = v.params().cg_height_m;
+    v.place(Vec3::Y * height, 0.0);
+    v.state_mut().gear = 1;
+    let mut moved = false;
+    for step in 0..2200 {
+        let input = VehicleInput {
+            throttle: if step > 300 { 0.4 } else { 0.0 },
+            ..Default::default()
+        };
+        v.step(&GROUND, &input, DT);
+        for w in v.state().wheels.iter() {
+            assert_eq!(w.compression_m, 0.0, "rigid tier must not travel");
+            assert_eq!(w.hub_offset_m, Vec3::ZERO);
+            assert!(w.load_n.is_finite() && w.load_n >= 0.0);
+        }
+        if step == 200 {
+            assert!(
+                v.state()
+                    .wheels
+                    .iter()
+                    .all(|w| w.contact && w.load_n > 100.0)
+            );
+        }
+        if v.state().speed_mps > 2.0 {
+            moved = true;
+        }
+    }
+    let total: f32 = v.state().wheels.iter().map(|w| w.load_n).sum();
+    let weight = v.params().mass_kg * 9.81;
+    assert!(
+        (total / weight - 1.0).abs() < 0.05,
+        "rigid total load {total} vs weight {weight}"
+    );
+    assert!(
+        moved,
+        "rigid tier resolver car should accelerate via tire contact"
+    );
+}
+
+/// 测试用初始激活：把车放到地面并预置车轮滚动（避免离合器起步耗时）。
+fn activate(v: &mut Vehicle) {
+    let mut s = *v.state();
+    s.gear = 1;
+    *v.state_mut() = s;
 }

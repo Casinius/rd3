@@ -49,8 +49,13 @@ impl Rd3Race {
         if player_car.is_empty() {
             return Err("player car id must not be empty".into());
         }
-        let root = AssetRoot::new(root);
-        let track = root.track(track).map_err(|e| e.to_string())?;
+        let path = Path::new(root);
+        let packs = pack_roots(root)?;
+        let assets = AssetRoot::new(path);
+        let track = match &packs {
+            Some(packs) => track_from_packs(packs, track)?,
+            None => assets.track(track).map_err(|e| e.to_string())?,
+        };
         let mut car_ids: [String; RD3_RACE_CARS] = std::array::from_fn(|i| SEATS[i].1.to_string());
         // Keep the three AI seats distinct: if the player takes an AI car,
         // move the displaced AI driver into the default player car.
@@ -61,7 +66,10 @@ impl Rd3Race {
         let mut racers = Vec::with_capacity(RD3_RACE_CARS);
         for (i, (name, _, pace, offset)) in SEATS.iter().copied().enumerate() {
             let id = &car_ids[i];
-            let vehicle = load_vehicle(&root, id).map_err(|e| format!("{id}: {e}"))?;
+            let vehicle = match &packs {
+                Some(packs) => vehicle_from_packs(packs, id).map_err(|e| format!("{id}: {e}"))?,
+                None => load_vehicle(&assets, id).map_err(|e| format!("{id}: {e}"))?,
+            };
             let session = DriveSession::start(vehicle, &track)?;
             let profile = DriverProfile::new(name)
                 .with_pace(pace)
@@ -438,6 +446,37 @@ mod tests {
             );
             assert!(missing.is_null());
             assert!(!CStr::from_ptr(rd3_last_error()).to_bytes().is_empty());
+        }
+    }
+
+    #[test]
+    fn pack_race_loads_converted_pack() {
+        let root_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../packs/rd3")
+            .canonicalize()
+            .expect("converted rd3 pack");
+        let root = CString::new(root_path.to_str().unwrap()).unwrap();
+        unsafe {
+            assert_eq!(
+                rd3_pack_has(root.as_ptr(), c"don1_rai".as_ptr(), c"bgtx".as_ptr()),
+                1
+            );
+            let race =
+                rd3_race_create_for_car(root.as_ptr(), c"don1_rai".as_ptr(), 1, c"bgtx".as_ptr());
+            assert!(!race.is_null(), "{:?}", CStr::from_ptr(rd3_last_error()));
+            let mut out = Rd3RaceSnapshot::default();
+            assert_eq!(rd3_race_snapshot(race, &mut out), OK);
+            assert_eq!(
+                (out.phase, out.player_index, out.laps),
+                (RD3_RACE_COUNTDOWN, 3, 1)
+            );
+            for (car, id) in out.cars.iter().zip(["gttu", "45gt", "for1", "bgtx"]) {
+                assert_eq!(
+                    CStr::from_ptr(car.car_id.as_ptr()).to_bytes(),
+                    id.as_bytes()
+                );
+            }
+            rd3_race_destroy(race);
         }
     }
 }

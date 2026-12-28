@@ -34,7 +34,7 @@ fn physics_wheel_x_matches_visual_centers() {
         let body_dims = root.body_dims(&car.car_id).ok().flatten();
         let axle_z = root.axle_z_positions(&car.car_id).ok().flatten();
         // 与 rd3-app `PlayerCar::spawn_on_track` 完全相同的构造路径
-        let vehicle = Vehicle::with_wheel_and_body(
+        let vehicle = rd3_core::support::vehicle_with_wheel_and_body(
             &car_data,
             wheel,
             body_dims.map(|d| d.0),
