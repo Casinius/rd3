@@ -1,0 +1,6 @@
+Vehicle::step, FlatGround, 1 kHz, 64 x 32 steps/case, x86_64
+Straight material=false: p50=80.698 us p95=118.926 us alloc+realloc=0 total heap=66447 B [active,swept,probes,iters]=[0.0, 0.0, 0.0, 0.0] residual_max=0.000000 Nms
+CombinedSlide material=false: p50=95.476 us p95=137.874 us alloc+realloc=0 total heap=776 B [active,swept,probes,iters]=[0.0, 0.0, 0.0, 0.0] residual_max=0.000000 Nms
+RearLock material=false: p50=86.905 us p95=127.149 us alloc+realloc=0 total heap=776 B [active,swept,probes,iters]=[0.0, 0.0, 0.0, 0.0] residual_max=0.000000 Nms
+Burnout material=false: p50=52.409 us p95=82.999 us alloc+realloc=0 total heap=776 B [active,swept,probes,iters]=[0.0, 0.0, 0.0, 0.0] residual_max=0.000000 Nms
+HighSpeed material=false: p50=223.235 us p95=328.091 us alloc+realloc=0 total heap=776 B [active,swept,probes,iters]=[0.0, 0.0, 0.0, 0.0] residual_max=0.000000 Nms
