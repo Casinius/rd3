@@ -1,0 +1,29 @@
+ M README.md
+ M bridge/src/lib.rs
+ M crates/rd3-race-shim/src/racing/pursuit.rs
+ M crates/rd3-race-shim/src/racing/session.rs
+ M crates/rd3-sim/src/sim/drivetrain.rs
+ M crates/rd3-sim/src/sim/mod.rs
+ M crates/rd3-sim/src/sim/vehicle.rs
+ M crates/rd3-vehicle-data/data/vehicles.toml
+ M crates/rd3-vehicle-data/src/bin/rd3_pack_export.rs
+ M crates/rd3-vehicle-data/src/pack.rs
+ M crates/rd3-vehicle-data/src/resolve.rs
+ M crates/rd3-vehicle-data/src/vehicle_config.rs
+ M crates/rd3-vehicle-data/tests/pack.rs
+ M packs/demo/README.md
+ M vendor/rd3-core/examples/accel_trace.rs
+ M vendor/rd3-core/examples/dbg_hc06.rs
+ M vendor/rd3-core/examples/doff_probe.rs
+ M vendor/rd3-core/examples/proto_bench.rs
+ M vendor/rd3-core/examples/suspprobe.rs
+ M vendor/rd3-core/examples/tc2_probe.rs
+ M vendor/rd3-core/examples/tc_probe.rs
+ M vendor/rd3-core/tests/drivetrain_clutch.rs
+ M vendor/rd3-core/tests/dynamics.rs
+ M vendor/rd3-core/tests/thermal.rs
+?? convert.sh
+?? docs/TIRE_LAGRANGIAN_PLAN.md
+?? packs/jgtc500_diablo_gt1/
+?? packs/rally_volpe_r4/
+?? run.sh

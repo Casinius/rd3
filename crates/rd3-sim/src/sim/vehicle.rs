@@ -48,7 +48,7 @@ const FOOTPRINT_FALLBACK_STEPS: f32 = 4.0;
 const FOOTPRINT_DISTRIBUTED_STEPS: f32 = 8.0;
 
 #[inline]
-fn footprint_blend_weight(a_m: f32, v_roll: f32, dt: f32) -> f32 {
+pub(super) fn footprint_blend_weight(a_m: f32, v_roll: f32, dt: f32) -> f32 {
     if !a_m.is_finite() || !v_roll.is_finite() || !dt.is_finite() || dt <= 0.0 {
         return 1.0;
     }

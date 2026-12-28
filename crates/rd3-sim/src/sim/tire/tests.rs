@@ -1,6 +1,9 @@
 use super::*;
 use crate::tire_profile::{TireClass, TireProvenance, TireSource};
 
+#[path = "bench.rs"]
+mod bench;
+
 const FZ: f32 = 3500.0;
 
 fn profile_for_class(class: TireClass) -> crate::tire_profile::TireProfile {
