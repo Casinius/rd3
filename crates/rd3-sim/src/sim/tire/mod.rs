@@ -32,6 +32,7 @@ pub mod geometry;
 pub mod load;
 pub mod relaxation;
 pub mod rubber;
+pub mod tread;
 pub mod types;
 
 pub use carcass::{CarcassSliceLoad, CarcassVertical};
