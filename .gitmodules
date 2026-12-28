@@ -1,3 +1,4 @@
 [submodule "third_party/rbfx"]
 	path = third_party/rbfx
 	url = https://github.com/rbfx/rbfx.git
+	shallow = true
