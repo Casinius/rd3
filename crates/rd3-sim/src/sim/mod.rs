@@ -10,7 +10,7 @@
 //! * `Vehicle::state()`：渲染侧唯一读取入口，含 4 个车轮的接触/滑移/载荷，供 HUD 与遥测使用。
 //! * 车轮顺序恒为 `[FL, FR, RL, RR]`。
 //!
-//! 6DOF rigid body, multi-disc tire contact, brush tires and drivetrain are integrated
+//! 6DOF rigid body, multi-disc tire contact, SLS tread and drivetrain are integrated
 //! here. Parry supplies chassis contact geometry; this core solves its own impulses.
 
 mod chassis;
@@ -37,9 +37,7 @@ pub use engine::{
 };
 pub use thermal::ThermalState;
 pub use tire::{
-    BrushTire, ContactFeature, DiscHit, DiscPatch, FOOTPRINT_NX, FootprintInput,
-    FootprintSliceState, TireEnvelopeProfile, TireForce, TireInput, TirePatchState, TireResponse,
-    nominal_load_n,
+    BrushTire, ContactFeature, DiscHit, DiscPatch, TireEnvelopeProfile, TireForce, nominal_load_n,
 };
 pub use vehicle::{
     DriveLayout, GRAVITY, SUBSTEP_HZ, SliceContact, Vehicle, VehicleInput, VehicleSpec,
@@ -380,6 +378,7 @@ pub(crate) fn minimal_test_spec(drive: DriveLayout) -> VehicleSpec {
             None
         },
         gear_ratios: vec![0.09, 0.13, 0.16, 0.19, 0.22],
+        auto_shift: false,
         traction_control: false,
         reverse_ratio_inverse: 0.09,
         idle_rad_s,

@@ -44,6 +44,7 @@ fn ground() -> FlatGround {
 
 fn spawn() -> Vehicle {
     let mut v = rd3_core::support::vehicle(&car());
+    v.params_mut().auto_shift = true;
     v.place(Vec3::new(0.0, 1.2, 0.0), 0.0);
     v
 }

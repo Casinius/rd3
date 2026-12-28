@@ -372,6 +372,7 @@ impl Autopilot {
                 .clamp(-1.0, 1.0),
             throttle,
             brake,
+            request_auto_shift: true,
             ..Default::default()
         };
         let reset = if self.offroad_seconds > 3.0

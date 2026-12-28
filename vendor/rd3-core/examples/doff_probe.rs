@@ -1,6 +1,8 @@
+#[path = "../tests/support/sls.rs"]
+mod sls;
 use glam::Vec3;
 use rd3_core::assets::AssetRoot;
-use rd3_core::sim::{FlatGround, SUBSTEP_HZ, Vehicle, VehicleInput};
+use rd3_core::sim::{FlatGround, SUBSTEP_HZ, VehicleInput};
 const DT: f32 = 1.0 / SUBSTEP_HZ;
 fn main() {
     let root = AssetRoot::from_env();
@@ -36,31 +38,30 @@ fn main() {
             car.curve.is_some()
         );
         println!("shape={:?}", v.params().torque_shape);
-        let br = v.brush();
         println!(
-            "peak_slip(3000)={} peak_slip(6000)={} peak_phi={} c_half={} width={} tread_k={}",
-            br.peak_slip_ratio(3000.0),
-            br.peak_slip_ratio(6000.0),
-            br.shape_peak_phi,
+            "SLS-M7 k={:?} k1={:?} N/m³ tau={} s c_half={} width={}",
+            br.material.k,
+            br.material.k1,
+            br.material.tau,
             br.contact_half_length_m,
-            br.profile.width_m,
-            br.tread_stiffness_n_per_m2
+            br.profile.width_m
         );
-        // 直接扫 phi：峰值 phi 与 2x、3x 处的形状值（peak 应≈1）
-        let pk = br.shape_peak_phi;
-        println!(
-            "  shape(pk)={:.3} shape(2pk)={:.3} shape(3pk)={:.3} shape(5pk)={:.3}",
-            br.normalized_shape(pk),
-            br.normalized_shape(2.0 * pk),
-            br.normalized_shape(3.0 * pk),
-            br.normalized_shape(5.0 * pk)
-        );
+        for fz in [3000., 6000.] {
+            for kappa in [0.02, 0.05, 0.1, 0.2, 0.5, 1.] {
+                let f = sls::steady(br, fz, 20., 0., 20. * (1. + kappa), 0.);
+                println!(
+                    "  fz={fz} kappa={kappa} fx={} slide={}",
+                    f.fx, f.slide_ratio
+                );
+            }
+        }
         v.place(Vec3::new(0.0, 1.2, 0.0), 0.0);
         for _ in 0..1500 {
             v.step(&g, &VehicleInput::default(), DT);
         }
         let full = VehicleInput {
             throttle: 1.0,
+            request_auto_shift: true,
             ..Default::default()
         };
         for i in 0..30000 {

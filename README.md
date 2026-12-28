@@ -2,6 +2,8 @@
 
 This is an initial **running migration slice**, not yet a full game port. The source project `/home/cyan/rd3` is not modified. `vendor/rd3-core` is a deliberate snapshot; see its `UPSTREAM.md` before refreshing it.
 
+The vehicle simulation uses a single full-ring SLS tire solver. See [calibration, validation and release blockers](docs/tire/sls/README.md).
+
 ## Build with Xmake
 
 Requirements: Xmake, Rust/Cargo, CMake ≥3.25, C++17 compiler, graphics/audio development packages required by rbfx. This machine has two CPU cores; commands below build with two jobs. If `/tmp` is a small tmpfs, CMake compilation uses local `build/tmp`.
@@ -50,6 +52,8 @@ RD3_CAR=er_domaltazor ./scripts/run-rd3.sh
 `./scripts/run-rd3.sh` also supports three debug aids for automated runs: `RD3_AUTOSTART=1` skips the title screen, `RD3_AUTOPILOT=1` lets the Rust core's autopilot drive (useful for screenshot/soak testing without keyboard input), and `RD3_CAR=<carId>` preselects a render-manifest or pack-provided car ID (for example `RD3_CAR=hnsx`, or `RD3_CAR=er_domaltazor` with the layered AC pack). All are optional; normal play is unaffected. The title-screen selector is the union of render-manifest cars and layered pack cars that provide `model.glb`; the selection applies to both practice and race modes. The prototype currently uses Donington (`don1/rai`) and defaults to the 45gt car. The title screen starts a session; during play, **Esc** pauses, and the pause panel offers continue, restart session, return to the menu, or quit. Driving keys: **W** throttle, **S** brake, **A/D** steer, **Q/E** gear shift, **C** cycles Chase/Close/Far camera presets, and holding **B** looks backward.
 
 ### Driving devices and steering
+
+Shifting is manual by default (**Q** down, **E** up). To enable automatic upshifts and downshifts for a car, add `auto_shift = true` under `[drivetrain]` in its `car.toml` (for example, `packs/rd3/cars/45gt/car.toml`). AI drivers and autopilot shift automatically regardless of this setting.
 
 Keyboard driving uses a device adapter rather than sending key states to vehicle physics. Holding A/D moves a virtual steering control over time (centre to full lock: 0.5 s); releasing both, or holding both, requests return to centre (full lock to centre: 1/3 s). Reversing direction traverses the current position rather than jumping across centre. These are configurable-in-code input response rates, not a simulation of steering torque. Pause, restart, recovery and loss of focus clear the virtual control. Steering advances on active rendered-frame time, capped at 0.25 s per frame, independently of the core's 0.05 s physics catch-up budget.
 

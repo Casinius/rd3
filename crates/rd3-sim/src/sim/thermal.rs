@@ -1,7 +1,7 @@
 //! 轮胎热状态（胎温/胎压 → 附着）与制动热状态（刹车盘温度 → 热衰退）。
 //!
 //! 所有状态都是每轮独立的，**确定性**：没有随机、没有墙钟，只由 1 kHz 固定步长的
-//! 滑移功率与对流散热驱动。
+//! 界面摩擦、黏弹性内耗、制动热和对流散热驱动。
 //!
 //! # 标定约定（关键）
 //!
@@ -16,9 +16,8 @@
 //! 胎温热容 `C_tire = 2.0 kJ/K`（225 宽轮胎约 10 kg 橡胶+轮辋热容），
 //! 静止自然对流 `k = 20 W/K`（时间常数 100 s）；行驶时迎面气流带来
 //! 额外强制散热，每 1 m/s 车速增加 `1 W/K`（约 30 m/s 时时间常数降至
-//! 40 s），滑移积累的热量会在正常行驶中逐渐散掉。
-//! 所以「冷胎 → 最佳工作温 80°C」需要约 6×10⁴ J 的滑移功，相当于 3 秒内
-//! 持续侧滑 20 kW —— 比赛中两三圈才能热起来，符合真实。
+//! 40 s）。忽略散热时，从 20°C 升到 80°C 需要 1.2×10⁵ J，
+//! 相当于持续 6 秒的 20 kW 热输入。
 //!
 //! 刹车盘热容 `C_brake = 1.2 kJ/K`，散热 `k = 30 W/K`（时间常数 40 s），
 //! 衰退起点 400°C、完全衰退（×0.55）在 700°C：连续重刹 3-4 次足以上到
@@ -146,10 +145,10 @@ impl ThermalState {
 
     /// 推进一个子步（无迎面气流的静止/基准情形）。
     ///
-    /// * `tire_slip_power_w`：滑移耗散的功率（W，≥0，`≈ |F_slip|·|v_slip|`）
+    /// * `tire_heat_w`：本步已提交的界面摩擦和黏弹性内耗（含离斑恢复）之和除以 dt，W
     /// * `brake_power_w`：制动摩擦的功率（W，≥0，`≈ |T_brake|·|ω|`）
-    pub fn step(&mut self, tire_slip_power_w: f32, brake_power_w: f32, dt: f32) {
-        self.step_with_airspeed(tire_slip_power_w, brake_power_w, 0.0, dt);
+    pub fn step(&mut self, tire_heat_w: f32, brake_power_w: f32, dt: f32) {
+        self.step_with_airspeed(tire_heat_w, brake_power_w, 0.0, dt);
     }
 
     /// 推进一个子步，并按迎面气流速度计算轮胎强制对流散热。
@@ -161,13 +160,13 @@ impl ThermalState {
     /// * `airspeed_mps`：车辆相对空气的速度大小（m/s，≥0）
     pub fn step_with_airspeed(
         &mut self,
-        tire_slip_power_w: f32,
+        tire_heat_w: f32,
         brake_power_w: f32,
         airspeed_mps: f32,
         dt: f32,
     ) {
         let ambient = AMBIENT_C;
-        let p_tire = tire_slip_power_w.max(0.0);
+        let p_tire = tire_heat_w.max(0.0);
         let p_brake = brake_power_w.max(0.0);
         let airspeed = if airspeed_mps.is_finite() {
             airspeed_mps.clamp(0.0, TIRE_AIRFLOW_COOLING_MAX_SPEED_MPS)

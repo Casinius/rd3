@@ -62,6 +62,7 @@ fn demo_pack_loads_car_and_track() {
     let (spec, profile) = pack.car_spec("demo_gt").unwrap();
     assert_eq!(spec.mass_kg, 1320.0);
     assert_eq!(spec.drive, DriveLayout::Rear);
+    assert!(!spec.auto_shift);
     let expected_gears: Vec<f32> = [3.2f32, 2.1, 1.55, 1.2, 0.97, 0.82]
         .iter()
         .map(|r| 1.0 / r)
@@ -119,6 +120,14 @@ fn demo_pack_loads_car_and_track() {
     assert!(height.abs() < 1e-4);
     assert_eq!(surface, 0);
     assert_eq!(track.surface_name(0), "asphalt");
+}
+
+#[test]
+fn drivetrain_can_opt_into_auto_shift() {
+    let car = demo_car_toml().replace("[drivetrain]", "[drivetrain]\nauto_shift = true");
+    let root = temp_pack("auto_shift", &car);
+    let pack = PackRoot::open(&root).unwrap();
+    assert!(pack.car("c").unwrap().params().auto_shift);
 }
 
 #[test]

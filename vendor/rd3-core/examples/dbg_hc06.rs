@@ -66,6 +66,7 @@ fn main() {
     }
     let full = VehicleInput {
         throttle: 1.0,
+        request_auto_shift: true,
         ..Default::default()
     };
     let mut t100 = 0.0;

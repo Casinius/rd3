@@ -2,7 +2,7 @@
 //!
 //! `cargo run --release -p rd3-core --example sim_bench -- don1/rai 600`
 //!
-//! 输出每次 update 的平均/中位/p99 毫秒。用来判断"物理挪工作线程"值不值得：
+//! 输出每次 update 的平均/中位/p95/p99 毫秒。用来判断"物理挪工作线程"值不值得：
 //! 如果单帧只有零点几毫秒，挪线程换来的一帧输入延迟就是净亏。
 
 use std::time::Instant;
@@ -10,7 +10,7 @@ use std::time::Instant;
 use rd3_core::{
     assets::AssetRoot,
     racing::{DriveSession, DriverProfile, RaceConfig, RaceField, Racer},
-    sim::{Vehicle, VehicleInput},
+    sim::VehicleInput,
 };
 
 fn main() {
@@ -88,10 +88,11 @@ fn main() {
     let mean = samples.iter().sum::<f64>() / samples.len() as f64;
     let p = |q: f64| samples[((samples.len() as f64 - 1.0) * q) as usize];
     println!(
-        "update×{}: mean {:.3} ms  p50 {:.3}  p99 {:.3}  max {:.3}  ({} 台车, 1 kHz 子步)",
+        "SLS-C-v1 update×{}: mean {:.3} ms  p50 {:.3}  p95 {:.3}  p99 {:.3}  max {:.3}  ({} 台车, 1 kHz 子步)",
         frames,
         mean,
         p(0.50),
+        p(0.95),
         p(0.99),
         samples[samples.len() - 1],
         field.racers.len()

@@ -43,6 +43,7 @@ fn spawn() -> Vehicle {
     let mut v = rd3_core::support::vehicle(&car());
     // 热模型测试与 TC 默认值无关：显式开启 TC，保持原先的驱动滑移/车速工况。
     v.set_traction_control(true);
+    v.params_mut().auto_shift = true;
     v.place(Vec3::new(0.0, 1.2, 0.0), 0.0);
     v
 }

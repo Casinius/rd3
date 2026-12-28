@@ -101,6 +101,7 @@ struct DrivetrainOut {
     layout: &'static str,
     gear_ratios: Vec<f32>,
     reverse_ratio: f32,
+    auto_shift: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     differential: Option<DiffOut>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -364,6 +365,7 @@ fn car_out(
             layout: drive_str(spec.drive),
             gear_ratios,
             reverse_ratio,
+            auto_shift: spec.auto_shift,
             differential: Some(diff_out(&spec.axle_differential)),
             front_differential: spec.front_differential.as_ref().map(diff_out),
             center_differential: spec.center_differential.as_ref().map(diff_out),
@@ -800,6 +802,12 @@ fn compare_old_new(
         ),
     ] {
         cmp_f32(errs, name, a, b);
+    }
+    if old_s.auto_shift != new_s.auto_shift {
+        errs.push(format!(
+            "spec.auto_shift: 旧={} 新={}",
+            old_s.auto_shift, new_s.auto_shift
+        ));
     }
     if !cmp_drive(old_s.drive, new_s.drive) {
         errs.push(format!(

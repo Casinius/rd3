@@ -46,7 +46,7 @@ pub struct TireProfile {
     pub radius_m: f32,
     /// 胎面宽度（m）
     pub width_m: f32,
-    /// 扁平比（胎侧高 / 胎宽）。影响垂直刚度与松弛长度。
+    /// 扁平比（胎侧高 / 胎宽）。影响垂直刚度。
     pub aspect_ratio: f32,
     pub class: TireClass,
     /// 纵向峰值附着系数（干沥青）；侧向峰值再乘 `lat_mu_scale`。
@@ -55,9 +55,9 @@ pub struct TireProfile {
     pub brush_stiffness_long: f32,
     /// 侧向刷子刚度系数
     pub brush_stiffness_lat: f32,
-    /// 纵向松弛长度（m）。一阶切向变形 `du/dt=v_slip-(v_x/L)·u` 用。
+    /// 旧 pack 纵向松弛长度（m），只为数据往返保留，SLS 不叠加集总松弛。
     pub relaxation_length_long_m: f32,
-    /// 侧向松弛长度（m）。与纵向分开，侧向通常更长。
+    /// 旧 pack 侧向松弛长度（m），同上。
     pub relaxation_length_lat_m: f32,
     /// 侧向峰值相对纵向峰值的比例（<1）。
     ///

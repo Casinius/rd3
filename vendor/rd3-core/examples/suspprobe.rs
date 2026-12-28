@@ -49,6 +49,7 @@ fn spawn(root: &AssetRoot, id: &str) -> Vehicle {
     let dims = root.body_dims(id).ok().flatten();
     let axle_z = root.axle_z_positions(id).ok().flatten();
     let mut v = rd3_core::support::vehicle_with_wheel_and_body(&car, wheel, None, axle_z, dims);
+    v.params_mut().auto_shift = true;
     v.place(Vec3::new(0.0, 1.2, 0.0), 0.0);
     v
 }

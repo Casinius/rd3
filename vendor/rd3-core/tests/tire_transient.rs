@@ -1,16 +1,15 @@
-//! 统一低速 brush 轮胎的回归测试（`step_patch` / 无量纲滑移 `s = u/L`）。
-//!
-//! 覆盖：稳态与 `steady_force` 一致且与车速无关、松弛时间 `τ = L/|v_long|`、
-//! 低速/零速连续性、蠕行、静止保持、隐式轮速稳定、camber 与逐截面不变量。
+//! SLS transient response, vehicle wheel rotation and load transfer.
+#[path = "support/pose.rs"]
+mod pose;
+#[path = "support/sls.rs"]
+mod sls;
 use glam::Vec3;
 use rd3_core::{
     assets::{AssetRoot, CarData, Mech, MechFile},
     geom::Hit,
-    sim::{
-        BrushTire, DiscPatch, FlatGround, SUBSTEP_HZ, SurfaceProbe, TireInput, TirePatchState,
-        Vehicle, VehicleInput,
-    },
+    sim::{DiscPatch, FlatGround, SUBSTEP_HZ, SurfaceProbe, Vehicle, VehicleInput},
 };
+use sls::{Rig, steady};
 
 const DT: f32 = 1.0 / SUBSTEP_HZ;
 const SPEED: f32 = 30.0;
@@ -19,7 +18,7 @@ const GROUND: FlatGround = FlatGround {
     surface: 0,
 };
 
-/// `45gt` 的光头胎档案 + 1200 kg 测试质量：μ_peak 1.85，L 0.12 m。
+/// `45gt` 的光头胎档案 + 1200 kg 测试质量：μ_peak 1.85。
 fn slick_vehicle() -> Vehicle {
     let car = CarData {
         car_id: "45gt".into(),
@@ -41,17 +40,6 @@ fn nominal_fz(v: &Vehicle) -> f32 {
     v.params().mass_kg * 9.81 / 4.0
 }
 
-fn input(v_long: f32, v_lat: f32, surf: f32, fz: f32, camber: f32) -> TireInput {
-    TireInput {
-        v_long,
-        v_lat,
-        wheel_surface_speed: v_long,
-        fz,
-        surface_mu_scale: 1.0,
-        camber_rad: camber,
-    }
-}
-
 /// 把车夹在固定位姿上跑若干子步，返回左前轮的 `(Fz, Fy, slip_angle, slip_ratio)`。
 ///
 /// 每个子步都把速度/轮速重新写回，因此轮胎始终看到同一个侧偏和纯滚动，
@@ -64,25 +52,11 @@ fn rig(v: &mut Vehicle, angle_deg: f32, steps: usize) -> (f32, f32, f32, f32) {
         w.spin_vel = SPEED / v.params().wheel_radius(i);
     }
     for _ in 0..steps {
-        *v.state_mut() = s;
+        pose::hold_pose(v, s);
         v.step(&GROUND, &Default::default(), DT);
     }
     let w = v.state().wheels[0];
     (w.load_n, w.force_lat_n, w.slip_angle, w.slip_ratio)
-}
-
-/// 只用纵向滑移（轮速偏置）驱动，车身保持匀速，返回前左轮的切向状态。
-fn rig_spin(v: &mut Vehicle, slip: f32, steps: usize) -> [f32; 2] {
-    let mut s = *v.state();
-    s.velocity = Vec3::new(0.0, 0.0, SPEED);
-    for (i, w) in s.wheels.iter_mut().enumerate() {
-        w.spin_vel = SPEED * (1.0 + slip) / v.params().wheel_radius(i);
-    }
-    for _ in 0..steps {
-        *v.state_mut() = s;
-        v.step(&GROUND, &Default::default(), DT);
-    }
-    v.tire_patch_deflection(0)
 }
 
 /// 夹住车身位姿，只给轮子一个固定的轮面滑移速度，用来单独观察切向状态。
@@ -97,29 +71,15 @@ fn hold(v: &mut Vehicle, slip_speed: f32) {
 }
 
 #[test]
-fn steady_state_matches_steady_force() {
+fn vehicle_matches_uniform_sls() {
     let mut v = slick_vehicle();
-    let mut s = *v.state();
-    s.velocity = Vec3::new(SPEED * 0.05, 0.0, SPEED);
-    for (i, w) in s.wheels.iter_mut().enumerate() {
-        w.spin_vel = SPEED / v.params().wheel_radius(i);
-    }
-    *v.state_mut() = s;
-    for _ in 0..400 {
-        *v.state_mut() = s;
-        v.step(&GROUND, &Default::default(), DT);
-    }
-    let w = v.state().wheels[0];
-    let (fz, fy) = (w.load_n, w.force_lat_n);
-    let alpha = (0.05f32).atan();
-    let inp = input(SPEED, SPEED * alpha.tan(), 1.0, fz, 0.0);
-    let expected = v.brush().steady_force(inp).fy;
+    let (fz, fy, ..) = rig(&mut v, 0.05f32.atan().to_degrees(), 400);
+    let expected = sls::front_wheel(&v, fz, SPEED, SPEED * 0.05).fy;
     assert!(
-        (fy - expected).abs() <= expected.abs().max(1.0) * 0.05,
-        "vehicle Fy {fy:.3} vs steady_force {expected:.3} (Fz {fz:.1})"
+        expected < 0. && (fy - expected).abs() <= expected.abs().max(1.) * 0.05,
+        "{fy} vs {expected}"
     );
-    assert!(v.tire_patch_deflection(0)[1].abs() > 1e-5);
-
+    assert!(v.tread(0).unwrap().mean_deflection(2)[1].abs() > 1e-5);
     // 左右对称：负侧偏的侧向力应反号。
     for angle in [1.0, 3.0, 6.0] {
         let mut vp = slick_vehicle();
@@ -134,120 +94,41 @@ fn steady_state_matches_steady_force() {
 }
 
 #[test]
-fn steady_force_is_speed_independent() {
+fn sls_stiffens_with_shorter_residence() {
     let v = slick_vehicle();
     let b = v.brush();
-    let fz = nominal_fz(&v);
-    for fz in [0.5 * fz, 2.0 * fz] {
-        let f1 = b.force_from_normalized_slip(0.5, 0.2, fz, 1.0, 0.0);
-        let f2 = b.force_from_normalized_slip(0.5, 0.2, fz, 1.0, 0.0);
-        assert!((f1.fx - f2.fx).abs() < 1e-4 && (f1.fy - f2.fy).abs() < 1e-4);
-        // steady_force 对任意车速给出同一归一化滑移结果
-        for speed in [0.5f32, 30.0] {
-            let inp = TireInput {
-                v_long: speed,
-                v_lat: speed * 0.2,
-                wheel_surface_speed: speed * 1.5,
-                fz,
-                surface_mu_scale: 1.0,
-                camber_rad: 0.0,
-            };
-            let a = b.steady_force(inp);
-            let c = b.force_from_normalized_slip(0.5, -0.2, fz, 1.0, 0.0);
-            assert!(
-                (a.fx - c.fx).abs() <= c.fx.abs().max(1.0) * 1e-3,
-                "speed {speed}: {} vs {}",
-                a.fx,
-                c.fx
-            );
-            assert!(
-                (a.fy - c.fy).abs() <= c.fy.abs().max(1.0) * 1e-3,
-                "speed {speed}: {} vs {}",
-                a.fy,
-                c.fy
-            );
-        }
+    for load in [0.5, 2.] {
+        let fz = load * nominal_fz(&v);
+        let run = |speed| steady(b, fz, speed, 0.001 * speed, 1.001 * speed, 0.);
+        let slow = run(0.5);
+        let fast = run(30.);
+        assert!(
+            fast.fx > slow.fx && slow.fx > 0. && fast.fy < slow.fy && slow.fy < 0.,
+            "{slow:?} vs {fast:?}"
+        );
     }
-}
-
-/// 约 `τ = L/|v|` 对应的步数（≥ 2 步）。
-fn FORCE_TIME(speed: f32, l: f32) -> f32 {
-    (l / speed.max(1e-6) / DT).max(2.0)
 }
 
 #[test]
-fn relaxation_time_is_l_over_v_long() {
+fn held_shear_relaxes_to_equilibrium_on_material_time_scale() {
     let v = slick_vehicle();
     let b = v.brush();
-    let fz = nominal_fz(&v);
-    let l_long = b.relax_length_long();
-    let l_lat = b.relax_length_lat();
-    assert!(l_lat > l_long, "lat L {} > long L {}", l_lat, l_long);
-    for speed in [0.1f32, 0.5, 1.0, 30.0] {
-        let decay_long = 1.0 + DT * speed / l_long;
-        // steady u_long: sx = v_slip/|v_long| → u = L_long * sx
-        let inp = TireInput {
-            v_long: speed,
-            v_lat: 0.0,
-            wheel_surface_speed: speed * 1.1,
-            fz,
-            surface_mu_scale: 1.0,
-            camber_rad: 0.0,
-        };
-        let mut st = TirePatchState::default();
-        let r = b.step_patch(&mut st, inp, DT);
-        // 单步离散解：(1 - decay^-1) / (1 + dt|v|/L) 化简单步比例 = dt|v|/L / (1 + dt|v|/L)
-        let expected_ratio = 1.0 - 1.0 / decay_long;
-        let u_ss = (0.1 * speed) / (speed / l_long); // L_long * sx, sx = 0.1
-        let ratio = st.u[0] / u_ss;
+    let mut r = Rig::new(b, nominal_fz(&v), 0., 96);
+    let tau = b.material.tau as f32;
+    r.drive(-0.001, 0.001, 0.);
+    r.step(tau);
+    r.drive(0., 0., 0.);
+    // Successive equal windows have the same equilibrium term; the
+    // Maxwell contribution decays by exp(-1), even for step-mean force.
+    let a = r.step(tau);
+    let c = r.step(tau);
+    let d = r.step(tau);
+    for (x, y, z) in [(a.fx, c.fx, d.fx), (-a.fy, -c.fy, -d.fy)] {
+        assert!(x > y && y > z && z > 0.);
         assert!(
-            (ratio - expected_ratio).abs() < expected_ratio * 0.2 + 1e-4,
-            "speed {speed}: first-step ratio {ratio:.4} expected {expected_ratio:.4} (u={} ss={u_ss})",
-            st.u[0]
+            ((y - z) / (x - y) - (-1f32).exp()).abs() < 1e-3,
+            "{x} {y} {z}"
         );
-        assert!(r.dfx_ds.is_finite());
-        // 长时间后逼近稳态
-        for _ in 0..(30.0 * FORCE_TIME(speed, l_long)) as usize {
-            b.step_patch(&mut st, inp, DT);
-        }
-        let err = (st.u[0] - u_ss).abs() / u_ss;
-        assert!(err < 0.1, "speed {speed}: relaxed long u err {err:.3}");
-    }
-    // 零侧向滑移 + 侧向 v_lat 的松弛：u_lat 每步衰减因子 1/(1+dt·|v|/L_lat)
-    for speed in [0.1f32, 1.0, 30.0] {
-        let lat_inp = TireInput {
-            v_long: speed,
-            v_lat: 1.0,
-            wheel_surface_speed: speed,
-            fz,
-            surface_mu_scale: 1.0,
-            camber_rad: 0.0,
-        };
-        let mut st = TirePatchState::default();
-        let r = b.step_patch(&mut st, lat_inp, DT);
-        let decay = 1.0 + DT * speed / l_lat;
-        let expected_ratio = 1.0 - 1.0 / decay;
-        let u_ss_full = -1.0 / (speed / l_lat);
-        let ratio = st.u[1] / u_ss_full;
-        assert!(
-            (ratio - expected_ratio).abs() < expected_ratio * 0.2 + 1e-4,
-            "speed {speed}: lateral first-step {ratio:.4} expected {expected_ratio:.4}"
-        );
-        assert!(r.force.fy < 0.0, "v_lat=+1 应产生负 Fy: {}", r.force.fy);
-        for _ in 0..(30.0 * FORCE_TIME(speed, l_lat)) as usize {
-            b.step_patch(&mut st, lat_inp, DT);
-        }
-        // 状态可能被 PHI_CAP 径向限幅；要么收敛到 u_ss，要么（深滑移）被限幅。
-        // 此处 |sy| = 1/speed 很大，低速时会被限幅：只要求状态有限且非零（有界）。
-        let u_ss_full = -1.0 / (speed / l_lat);
-        let err = (st.u[1] - u_ss_full).abs() / u_ss_full.abs();
-        let capped = st.u[1] / u_ss_full < 1.0 - 0.1; // 被限幅时幅值小于稳态
-        assert!(
-            err < 0.1 || capped,
-            "speed {speed}: relaxed lateral u err {err:.3} (u={} ss={u_ss_full})",
-            st.u[1]
-        );
-        assert!(st.u[1].is_finite() && st.u[1] != 0.0);
     }
 }
 
@@ -256,83 +137,46 @@ fn continuity_across_zero_v_long() {
     let v = slick_vehicle();
     let b = v.brush();
     let fz = nominal_fz(&v);
-    let mut prev_fx = 0.0;
-    for speed in [-1.0f32, -0.01, -1e-4, 0.0, 1e-4, 0.01, 1.0] {
-        let inp = TireInput {
-            v_long: speed,
-            v_lat: 0.5,
-            wheel_surface_speed: speed + 0.002,
-            fz,
-            surface_mu_scale: 1.0,
-            camber_rad: 0.0,
-        };
-        let mut st = TirePatchState::default();
-        for _ in 0..500 {
-            b.step_patch(&mut st, inp, DT);
-        }
+    let cap = b.mu_for_load(fz) * fz;
+    let mut near = None::<(f32, f32)>;
+    for speed in [-1., -0.01, -1e-4, 0., 1e-4, 0.01, 1.] {
+        let mut r = Rig::new(b, fz, 0., 96);
+        r.drive(speed, 0.5, speed + 0.002);
+        r.mean(DT, 500);
+        let f = r.step(DT);
         assert!(
-            st.u[0].is_finite() && st.u[1].is_finite(),
-            "speed {speed}: state NaN"
+            r.wheel
+                .state()
+                .mean_deflection(0)
+                .iter()
+                .all(|x| x.is_finite())
         );
-        assert!(b.step_patch(&mut st, inp, DT).force.fx.is_finite());
+        assert!(f.fy < 0. && f.fx.hypot(f.fy) <= cap * 1.2);
         if speed.abs() <= 1e-4 {
-            // 低速极限：力由状态决定，仍有界
-            let f = b.force_from_normalized_slip(
-                st.u[0] / b.relax_length_long(),
-                st.u[1] / b.relax_length_lat(),
-                fz,
-                1.0,
-                0.0,
-            );
-            assert!(
-                f.fx.is_finite() && f.fy.is_finite() && f.phi <= 4.0 + 1e-3,
-                "speed {speed}: {f:?}"
-            );
+            if let Some((x, y)) = near {
+                assert!((f.fx - x).hypot(f.fy - y) < 0.01 * cap);
+            }
+            near = Some((f.fx, f.fy));
         }
-        prev_fx = st.u[0];
     }
-    // 跨零 v_long 时状态不应有明显跳变
-    assert!(prev_fx.is_finite());
 }
 
 #[test]
 fn zero_speed_creep_builds_state_to_plateau() {
-    // 固定轮面滑移速度 5 mm/s、车身静止：直接驱动 brush 的胎面状态，
-    // 避免整车轮速自由度把外部施加的滑移速度“吃掉”。
     let v = slick_vehicle();
     let b = v.brush();
     let fz = nominal_fz(&v);
-    let inp = TireInput {
-        v_long: 0.0,
-        v_lat: 0.0,
-        wheel_surface_speed: 0.005,
-        fz,
-        surface_mu_scale: 1.0,
-        camber_rad: 0.0,
-    };
-    let mut st = TirePatchState::default();
-    let mut resp = b.step_patch(&mut st, inp, DT);
-    for _ in 0..999 {
-        resp = b.step_patch(&mut st, inp, DT);
-    }
-    let u = st.u;
-    let phi = resp.force.phi;
-    assert!(u[0].is_finite() && phi.is_finite());
-    let limit = b.mu_for_load(fz) * fz;
+    let cap = b.mu_for_load(fz) * fz;
+    let mut r = Rig::new(b, fz, 0., 96);
+    r.drive(0., 0., 0.005);
+    r.mean(DT, 999);
+    let first = r.step(DT);
+    assert!(first.fx > 0.5 * cap, "{first:?} cap={cap}");
+    r.mean(DT, 4999);
+    let last = r.step(DT);
     assert!(
-        resp.force.fx.abs() > 0.5 * limit,
-        "5 mm/s 蠕行应建立高比例摩擦极限：fx={} limit={limit} (u={u:?}, phi={phi})",
-        resp.force.fx
-    );
-    assert!(phi > 0.5, "蠕行应到达深滑移平台: phi={phi}");
-    // 更长时间会继续增长并饱和（有界）
-    for _ in 0..5000 {
-        resp = b.step_patch(&mut st, inp, DT);
-    }
-    let phi2 = resp.force.phi;
-    assert!(
-        phi2 > phi && phi2 <= 4.0 + 1e-3,
-        "蠕行平台应单调趋近 PHI_CAP: {phi} -> {phi2}"
+        last.fx >= first.fx - 1. && last.fx > 0.95 * cap && last.fx <= 1.0001 * cap,
+        "{first:?} {last:?}"
     );
 }
 
@@ -348,7 +192,7 @@ fn static_hold_keeps_zero_force() {
         v.step(&GROUND, &Default::default(), DT);
     }
     let w = v.state().wheels[0];
-    let u = v.tire_patch_deflection(0);
+    let u = v.tread(0).unwrap().mean_deflection(2);
     assert!(
         w.force_long_n.abs() < 1.0 && w.force_lat_n.abs() < 1.0,
         "静止保持应接近零力: fx={} fy={} u={u:?}",
@@ -364,7 +208,7 @@ fn static_hold_keeps_zero_force() {
         hold(&mut v, 0.0);
         v.step(&GROUND, &Default::default(), DT);
     }
-    let u_end = v.tire_patch_deflection(0);
+    let u_end = v.tread(0).unwrap().mean_deflection(2);
     assert!(
         (u_end[0] - u[0]).abs() < 1e-5 && (u_end[1] - u[1]).abs() < 1e-5,
         "静止时状态漂移: {u:?} -> {u_end:?}"
@@ -376,50 +220,20 @@ fn static_hold_keeps_zero_force() {
 }
 
 #[test]
-fn static_lateral_deflection_at_zero_speed_yields_lateral_force_and_mz() {
-    let b = slick_vehicle().brush().profile;
-    let b = BrushTire::new(b, 3500.0);
-    let mut st = TirePatchState { u: [0.0, 0.002] };
-    // v_long == 0 时 u 不被衰减；一步内 u 直接积分 v_sy
-    let inp = TireInput {
-        v_long: 0.0,
-        v_lat: 0.0,
-        wheel_surface_speed: 0.0,
-        fz: 3000.0,
-        surface_mu_scale: 1.0,
-        camber_rad: 0.0,
-    };
-    let resp = b.step_patch(&mut st, TireInput { v_lat: -5.0, ..inp }, DT);
-    assert!(st.u[1].abs() > 1e-5, "侧向挠度应建立: {:?}", st.u);
-    assert!(
-        resp.force.fy.abs() > 1.0,
-        "静止侧向挠度应产生侧向力: {:?}",
-        resp.force
-    );
-    assert!(
-        resp.force.mz.abs() > 0.1,
-        "静止侧向挠度应产生 Mz: {:?}",
-        resp.force
-    );
-    // 零侧向挠度/滑移 → 零侧向力与零 Mz
-    let mut st0 = TirePatchState::default();
-    let r0 = b.step_patch(&mut st0, inp, DT);
-    assert!(
-        r0.force.fy.abs() < 1e-6 && r0.force.mz.abs() < 1e-3,
-        "{:?}",
-        r0.force
-    );
-    // 纯纵向滑移不应产生 Mz
-    let mut st1 = TirePatchState::default();
-    let r1 = b.step_patch(
-        &mut st1,
-        TireInput {
-            wheel_surface_speed: 0.005,
-            ..inp
-        },
-        DT,
-    );
-    assert!(r1.force.mz.abs() < 1e-6, "纯纵向不应有 Mz: {:?}", r1.force);
+fn static_lateral_deflection_yields_force_without_artificial_trail() {
+    let v = slick_vehicle();
+    let mut r = Rig::new(v.brush(), 3000., 0., 96);
+    let rest = r.step(DT);
+    assert!(rest.fy.abs() < 1e-6 && rest.mz.abs() < 1e-3);
+    r.drive(0., -5., 0.);
+    let f = r.step(DT);
+    assert!(r.wheel.state().mean_deflection(0)[1] > 1e-5);
+    assert!(f.fy > 1. && f.mz.abs() < 1e-3);
+    r.drive(0., 0., 0.);
+    assert!(r.step(DT).fy > 1.);
+    let mut long = Rig::new(v.brush(), 3000., 0., 96);
+    long.drive(0., 0., 0.005);
+    assert!(long.step(DT).mz.abs() < 1e-6);
 }
 
 #[test]
@@ -498,39 +312,13 @@ fn camber_consistency() {
     let v = slick_vehicle();
     let b = v.brush();
     let fz = nominal_fz(&v);
-    // 无 camber 的对称性：+sy 与 -sy 力反号
-    let a = b.force_from_normalized_slip(0.0, 0.3, fz, 1.0, 0.0);
-    let c = b.force_from_normalized_slip(0.0, -0.3, fz, 1.0, 0.0);
-    assert!((a.fy + c.fy).abs() < a.fy.abs().max(1.0) * 1e-3);
+    let run = |vy, cam| steady(b, fz, 10., vy, 10., cam);
+    let a = run(-3., 0.);
+    let c = run(3., 0.);
+    assert!((a.fy + c.fy).abs() < a.fy.abs().max(1.) * 1e-3);
     assert!((a.mz + c.mz).abs() < 1e-3);
-    // 负 camber 抬高侧向峰值，正 camber 降低
-    let fy_cam = |camber: f32| {
-        b.force_from_normalized_slip(0.0, 1e6, fz, 1.0, camber)
-            .fy
-            .abs()
-    };
-    assert!(fy_cam(-0.05) > fy_cam(0.0) && fy_cam(0.0) > fy_cam(0.05));
-    // step_patch 与 force_from_normalized_slip 一致
-    for camber in [-0.05, 0.0, 0.05] {
-        let mut st = TirePatchState::default();
-        let inp = TireInput {
-            v_long: 10.0,
-            v_lat: 0.5,
-            wheel_surface_speed: 10.0,
-            fz,
-            surface_mu_scale: 1.0,
-            camber_rad: camber,
-        };
-        let r = b.step_patch(&mut st, inp, DT);
-        let f = b.force_from_normalized_slip(
-            st.u[0] / b.relax_length_long(),
-            st.u[1] / b.relax_length_lat(),
-            fz,
-            1.0,
-            camber,
-        );
-        assert!((r.force.fy - f.fy).abs() < 1e-2 && (r.force.fx - f.fx).abs() < 1e-2);
-    }
+    let peak = |cam| run(-10., cam).fy;
+    assert!(peak(-0.05) > peak(0.) && peak(0.) > peak(0.05));
 }
 
 #[test]
@@ -589,27 +377,15 @@ fn combined_slip_stays_inside_friction_ellipse() {
     for load in [0.5, 1.0, 2.0] {
         let fz = nominal * load;
         let mu = v.brush().mu_for_load(fz);
-        // 无 camber 时椭圆上限的侧向分量由 sy=0 的力反推
-        let lat_limit = |camber: f32| {
-            v.brush()
-                .force_from_normalized_slip(1e6, 0.0, fz, 1.0, camber)
-                .fx
-                .abs()
-                / (mu * fz)
-        };
-        let _ = lat_limit;
         for sx in [0.02, 0.1, 0.5, 2.0] {
             for sy in [0.02, 0.1, 0.5, 2.0] {
                 for camber in [-0.05, 0.0, 0.05] {
-                    let f = v
-                        .brush()
-                        .force_from_normalized_slip(sx, sy, fz, 1.0, camber);
-                    // clamp 前力只在椭圆内；纯纵向/纯侧向极值即上限
-                    // camber 无 thrust 的椭圆上限：camber=0 的 lat 上限 × camber 增益
-                    let _ = camber;
-                    let fmax_side = mu * fz * v.brush().profile.lat_mu_scale.min(1.2);
+                    let f = steady(v.brush(), fz, SPEED, -sy * SPEED, SPEED * (1. + sx), camber);
+                    let p = v.brush().profile;
+                    let fmax_side =
+                        mu * fz * (p.lat_mu_scale * (1. - camber * p.camber_gain)).min(1.2);
                     let r = (f.fx / (mu * fz)).hypot(f.fy / fmax_side.max(1e-3));
-                    assert!(r <= 1.05, "load {load} sx {sx} sy {sy}: r={r:.3}");
+                    assert!(r <= 1.0001, "load {load} sx {sx} sy {sy}: r={r:.3}");
                     assert!(f.fx.is_finite() && f.fy.is_finite());
                 }
             }
@@ -618,62 +394,72 @@ fn combined_slip_stays_inside_friction_ellipse() {
 }
 
 #[test]
-fn airborne_and_place_clear_deflection() {
+fn airborne_unloads_and_place_resets_all_four_wheels() {
     let mut v = slick_vehicle();
-    rig(&mut v, 2.0, 200);
-    assert!(v.tire_patch_deflection(0).iter().any(|x| x.abs() > 1e-6));
-    v.state_mut().position.y += 1.0;
+    for i in 0..4 {
+        assert!(v.tread(i).is_some() && v.tread_solution(i).is_some());
+    }
+    assert!(v.tread(4).is_none() && v.tread_solution(4).is_none());
+    rig(&mut v, 2., 200);
+    assert!(v.tread(0).unwrap().mean_deflection(2)[1].abs() > 1e-6);
+    v.state_mut().position.y += 1.;
+    let mut stored = v.tread(0).unwrap().stored_j();
     for _ in 0..10 {
         v.step(&GROUND, &Default::default(), DT);
+        let next = v.tread(0).unwrap().stored_j();
+        assert!(next > 0. && next < stored);
+        let step = &v.tread_solution(0).unwrap().step;
+        assert_eq!(step.friction_heat_j, 0.);
+        assert!(step.visco_heat_j > 0.);
+        stored = next;
     }
-    assert_eq!(v.tire_patch_deflection(0), [0.0, 0.0]);
-    assert!(
-        (0..4).all(|i| v.tire_patch_deflection(i) == [0.0, 0.0]),
-        "离地后应四轮全部清零"
-    );
-    assert!(
-        (0..4).all(|i| (0..5).all(|k| v.tire_slice_deflection(i, k) == [0.0, 0.0] || true)),
-        "逐截面状态不应为 NaN"
-    );
-    assert!(
-        v.state()
-            .wheels
-            .iter()
-            .all(|w| w.force_long_n == 0.0 && w.force_lat_n == 0.0)
-    );
-
-    v.place(Vec3::Y * v.params().cg_height_m, 0.0);
-    rig(&mut v, 2.0, 200);
-    assert!(v.tire_patch_deflection(0).iter().any(|x| x.abs() > 1e-6));
-    v.place(Vec3::Y * v.params().cg_height_m, 0.0);
-    assert_eq!(v.tire_patch_deflection(0), [0.0, 0.0]);
-    assert!(
-        (0..4).all(|i| v.tire_patch_deflection(i) == [0.0, 0.0]),
-        "place 后应四轮全部清零"
-    );
+    for (i, w) in v.state().wheels.iter().enumerate() {
+        assert!(w.force_long_n == 0. && w.force_lat_n == 0.);
+        let t = v.tread(i).unwrap();
+        assert!((0..5).all(|k| t.active(k).is_empty()));
+    }
+    v.place(Vec3::Y * v.params().cg_height_m, 0.);
+    rig(&mut v, 2., 200);
+    assert!(v.tread(0).unwrap().mean_deflection(2)[1].abs() > 1e-6);
+    let before = v.tread(0).unwrap().history(2, 0);
+    assert!(before.contact_s > 0.);
+    v.place(Vec3::Y * v.params().cg_height_m, 0.);
+    assert_eq!(v.tread(0).unwrap().history(2, 0), before);
+    for i in 0..4 {
+        let t = v.tread(i).unwrap();
+        assert_eq!(t.stored_j(), 0.);
+        for k in 0..5 {
+            assert!(t.active(k).is_empty());
+            assert_eq!(t.mean_deflection(k), [0., 0.]);
+        }
+    }
 }
 
 #[test]
 fn vehicle_turn_slip_moment_opposes_yaw() {
     for steer in [0.0f32, 0.3] {
-        for yaw in [0.0f32, 0.5, -0.5] {
-            let mut v = slick_vehicle();
-            let mut s = *v.state();
-            s.velocity = Vec3::new(0.0, 0.0, 10.0);
-            for (i, w) in s.wheels.iter_mut().enumerate() {
-                w.spin_vel = 10.0 / v.params().wheel_radius(i);
-            }
-            s.angular_velocity = Vec3::Y * yaw;
-            *v.state_mut() = s;
-            v.step(
-                &GROUND,
-                &VehicleInput {
-                    steer,
-                    ..Default::default()
-                },
-                DT,
-            );
-            for (i, w) in v.state().wheels.iter().enumerate() {
+        // turn_mz includes pneumatic trail. Prescribe pure rolling at the
+        // tested wheel center so the only slip gradient is due to yaw.
+        let input = VehicleInput {
+            steer,
+            ..Default::default()
+        };
+        let mut fixture = slick_vehicle();
+        fixture.step(&GROUND, &input, DT);
+        for (i, contact) in fixture.state().wheels.iter().enumerate() {
+            let forward = glam::Quat::from_rotation_y(contact.steer) * Vec3::Z;
+            for yaw in [0.0f32, 0.5, -0.5] {
+                let mut v = slick_vehicle();
+                let mut s = *v.state();
+                s.angular_velocity = Vec3::Y * yaw;
+                s.velocity = 10. * forward - s.angular_velocity.cross(contact.point - s.position);
+                for (k, w) in s.wheels.iter_mut().enumerate() {
+                    w.spin_vel = 10. / v.params().wheel_radius(k);
+                }
+                *v.state_mut() = s;
+                v.step(&GROUND, &input, DT);
+                let w = &v.state().wheels[i];
+                assert!(w.contact);
                 if yaw == 0.0 {
                     assert!(
                         w.turn_mz_nm.abs() < 1e-3,
@@ -787,13 +573,18 @@ fn slice_forces_sum_to_total_under_partial_contact() {
         w.slice_force_error_n
     );
     assert!(
-        (0..5).any(|k| v.tire_slice_deflection(0, k).iter().any(|x| x.abs() > 1e-6)),
+        (0..5).any(|k| v
+            .tread(0)
+            .unwrap()
+            .mean_deflection(k)
+            .iter()
+            .any(|x| x.abs() > 1e-6)),
         "active 截面状态没有建立"
     );
 }
 
 #[test]
-fn turn_mz_fades_at_zero_speed() {
+fn turn_moment_is_finite_at_zero_speed() {
     let mut v = slick_vehicle();
     let mut s = *v.state();
     s.velocity = Vec3::ZERO;

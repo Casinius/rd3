@@ -29,6 +29,7 @@
 #   engine_cylinders                    缸数 (1..16)，扭矩曲线合成用
 #   engine_displacement_l               排量 (L)，扭矩曲线合成用
 #   peak_torque_rpm                     峰值扭矩转速 (rpm)，扭矩曲线合成用
+#   auto_shift                          玩家自动升降挡，缺省 false（手动）；true 开启
 #   traction_control                    牵引力控制开关，缺省 false（关闭）；true 开启
 #   wheelbase_m                          轴距 (m)
 #   axle_front_z_m / axle_rear_z_m       前后轴纵向坐标 (m)，前 + 后 -

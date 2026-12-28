@@ -388,6 +388,8 @@ struct DrivetrainManifest {
     #[serde(default)]
     reverse_ratio: Option<f32>,
     #[serde(default)]
+    auto_shift: bool,
+    #[serde(default)]
     differential: Option<PackDifferential>,
     #[serde(default)]
     front_differential: Option<PackDifferential>,
@@ -1061,6 +1063,7 @@ fn build_spec(
         rear_camber_rad: camber_rear_deg.to_radians(),
         gear_ratios,
         reverse_ratio_inverse,
+        auto_shift: m.drivetrain.auto_shift,
         traction_control: m.engine.traction_control,
         idle_rad_s,
         redline_rad_s,

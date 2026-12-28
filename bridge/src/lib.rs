@@ -593,6 +593,7 @@ fn checked_input(dt: f32, mode: u32, input: Rd3Input) -> Option<VehicleInput> {
             handbrake: input.handbrake,
             shift_up: input.shift_up != 0,
             shift_down: input.shift_down != 0,
+            request_auto_shift: false,
         }
         .clamped(),
     )

@@ -117,6 +117,27 @@ fn full_throttle_launch_slips_then_locks() {
 }
 
 #[test]
+fn upshift_requires_opt_in_at_redline() {
+    let mut v = spawn(&multi_gear());
+    let full = VehicleInput {
+        throttle: 1.0,
+        ..Default::default()
+    };
+    let g = ground();
+    for _ in 0..8000 {
+        v.step(&g, &full, DT);
+        assert_eq!(v.state().gear, 1);
+    }
+    assert!(v.state().rpm > v.params().redline_rad_s * 0.985);
+
+    v.params_mut().auto_shift = true;
+    for _ in 0..500 {
+        v.step(&g, &full, DT);
+    }
+    assert_eq!(v.state().gear, 2);
+}
+
+#[test]
 fn shift_cuts_engagement_and_reengages_in_new_gear() {
     let g = ground();
     let mut v = spawn(&multi_gear());

@@ -542,6 +542,7 @@ pub struct SpecInputs {
     /// 内部反向速比列表（与 `VehicleSpec::gear_ratios` 同一语义）。
     pub gear_ratios: Vec<f32>,
     pub reverse_ratio_inverse: f32,
+    pub auto_shift: bool,
     pub traction_control: bool,
     pub idle_rad_s: f32,
     pub redline_rad_s: f32,
@@ -565,6 +566,7 @@ pub struct SpecInputs {
 /// 从标准化的 [`CarTuning`] 与显式输入装配 [`VehicleSpec`]（并回传轮胎档案）。
 pub fn assemble_vehicle_spec(t: &CarTuning, inputs: SpecInputs) -> (VehicleSpec, TireProfile) {
     let SpecInputs {
+        auto_shift,
         drive,
         max_steer_rad,
         front_camber_rad,
@@ -705,6 +707,7 @@ pub fn assemble_vehicle_spec(t: &CarTuning, inputs: SpecInputs) -> (VehicleSpec,
         ackermann_factor,
         drive,
         gear_ratios,
+        auto_shift,
         traction_control,
         reverse_ratio_inverse,
         idle_rad_s,
@@ -894,6 +897,7 @@ pub fn resolve_vehicle_spec_and_profile(
         max_steer_rad,
         front_camber_rad: m.front_static_camber_rad.unwrap_or(0.0),
         rear_camber_rad: m.rear_static_camber_rad.unwrap_or(0.0),
+        auto_shift: prototype.and_then(|p| p.auto_shift).unwrap_or(false),
         gear_ratios,
         reverse_ratio_inverse,
         traction_control,
@@ -1017,6 +1021,7 @@ mod tests {
         assert!((max - 1.0).abs() < 1e-5, "max={max}");
         assert!(p.peak_torque_nm > 0.0);
         assert!(!p.traction_control, "默认应关闭 TC");
+        assert!(!p.auto_shift, "默认应手动换挡");
     }
 
     #[test]

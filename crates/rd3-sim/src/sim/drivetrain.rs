@@ -306,8 +306,7 @@ impl Drivetrain {
         //    恢复。真实的 TC 也是“快切慢回”，纯瞬时 bang-bang 在
         //    AWD 大齿比车（doff 1 档 18.3:1）上会 25 Hz 正负抖动。
         //
-        // 目标滑移率取轮胎纵向峰值滑移率 `peak_slip_ratio`：低于它
-        // 说明还在上升段，不应该干预；超过 ~1.5 倍说明已滑到下降段。
+        // 目标取全周 SLS 台架上达到峰值 99% 的上升段滑移率，按轮载和车速插值。
         let driven = driven_wheels(params.drive);
         let mut tc_target = 1.0f32;
         if !self.tc_enabled {
@@ -423,13 +422,16 @@ impl Drivetrain {
         self.drive_force_n = direction * self.engine_torque_nm * reduction * DRIVETRAIN_EFFICIENCY
             / params.wheel_radius_avg();
 
-        // 自动换挡（占位：阈值逻辑本阶段不变，用本步子更新后的 rpm/engine_omega
-        // 判断；只加降挡过转保护——新档对应转速超过 redline*0.98 则禁止降挡）。
+        // 手动模式只响应上面的升降挡输入。自动降挡时禁止目标转速超过红线的 98%。
         // 只有离合器已锁止（发动机与当前档位同步）才换挡：否则换挡后发动机仍
         // 高速滑摩（离合器分开、转速不降）会连锁升到最高档（旧模型的假 rpm
         // 跟随会在一步内降 1.8% 自动避开）。
-        let synced = self.clutch_locked;
-        if self.shift_timer <= 0.0 && synced && params.gear_ratios.len() > 1 && self.gear >= 1 {
+        if (params.auto_shift || input.request_auto_shift)
+            && self.shift_timer <= 0.0
+            && self.clutch_locked
+            && params.gear_ratios.len() > 1
+            && self.gear >= 1
+        {
             if self.rpm > redline * 0.985 && (self.gear as usize) < params.gear_ratios.len() {
                 self.begin_shift(self.gear + 1);
             } else if self.rpm < idle * 1.25 && self.gear > 1 && state.forward_speed_mps < 30.0 {

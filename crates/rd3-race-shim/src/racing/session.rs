@@ -256,6 +256,7 @@ impl<V: SimVehicle> DriveSession<V> {
             DriveMode::Manual(input) => input,
             DriveMode::FullThrottle => VehicleInput {
                 throttle: 1.0,
+                request_auto_shift: true,
                 ..Default::default()
             },
             DriveMode::Autopilot => {

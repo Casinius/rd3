@@ -6,12 +6,16 @@
 //! * 带 camber 的圆角胎肩：载荷向低侧胎肩平滑转移，无 NaN/负载荷；
 //! * 三角形网格接触：局部包络半径生效，表面优先级/单 lane 去重保持。
 
+#[path = "support/pose.rs"]
+mod pose;
+#[path = "support/sls.rs"]
+mod sls;
 use glam::{Quat, Vec3};
 use rd3_core::assets::{CarData, Mech, MechFile};
 use rd3_core::sim::tire::{
     CarcassVertical, ContactFeature, TireEnvelopeProfile, resolve_normal_contact,
 };
-use rd3_core::sim::{DiscPatch, FlatGround, SUBSTEP_HZ, TireInput, Vehicle, VehicleInput};
+use rd3_core::sim::{DiscPatch, FlatGround, SUBSTEP_HZ, VehicleInput};
 
 const DT: f32 = 1.0 / SUBSTEP_HZ;
 const RADIUS: f32 = 0.33;
@@ -55,7 +59,7 @@ fn approx(actual: f32, expected: f32, rel: f32, abs: f32, label: &str) {
 }
 
 #[test]
-fn flat_upright_shoulder_zero_matches_legacy_disc_and_steady_force() {
+fn flat_upright_shoulder_zero_matches_flat_disc_and_uniform_sls() {
     let hub_y = 0.32f32;
     let depth = RADIUS - hub_y;
     let mut legacy = DiscPatch::new(Vec3::Y * hub_y, Vec3::X, RADIUS, WIDTH);
@@ -94,7 +98,7 @@ fn flat_upright_shoulder_zero_matches_legacy_disc_and_steady_force() {
     assert!(contact.point.length() < 1e-5, "point={:?}", contact.point);
     assert!(contact.normal.distance(Vec3::Y) < 1e-5);
 
-    // 稳态整车横向力仍与刷子解析 oracle 一致（沿用 tire_transient 的 5% 容差）。
+    // 稳态整车横向力与均匀接地 SLS 台架一致（沿用 tire_transient 的 5% 容差）。
     let mut v = rd3_core::support::vehicle(&test_car());
     v.set_tire_shoulder_radius(0.0, 0.0);
     v.place(Vec3::Y * v.params().cg_height_m, 0.0);
@@ -106,27 +110,18 @@ fn flat_upright_shoulder_zero_matches_legacy_disc_and_steady_force() {
         w.spin_vel = speed / v.params().wheel_radius(i);
     }
     for _ in 0..400 {
-        *v.state_mut() = s;
+        pose::hold_pose(&mut v, s);
         v.step(&GROUND, &VehicleInput::default(), DT);
     }
     let w = v.state().wheels[0];
     assert!(w.contact);
     let sum: f32 = w.slices.iter().map(|slice| slice.load_n).sum();
     assert!((sum - w.load_n).abs() <= w.load_n * 1e-4 + 1.0);
-    let expected_fy = v
-        .brush()
-        .steady_force(TireInput {
-            v_long: speed,
-            v_lat: lat,
-            wheel_surface_speed: speed,
-            fz: w.load_n,
-            surface_mu_scale: 1.0,
-            camber_rad: 0.0,
-        })
-        .fy;
+    let expected_fy = sls::front_wheel(&v, w.load_n, speed, lat).fy;
+    assert!(expected_fy < 0.);
     assert!(
         (w.force_lat_n - expected_fy).abs() <= expected_fy.abs().max(1.0) * 0.05,
-        "vehicle Fy {} vs steady_force {expected_fy}",
+        "vehicle Fy {} vs uniform SLS {expected_fy}",
         w.force_lat_n
     );
 }

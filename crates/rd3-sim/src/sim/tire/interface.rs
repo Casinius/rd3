@@ -5,21 +5,51 @@ use glam::DVec2;
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Return {
     pub stress: DVec2,
+    denom: DVec2,
     pub slip: DVec2,
     pub iterations: u32,
+}
+
+impl Return {
+    /// Differentiate the same associated projection. Both limits scale with
+    /// pressure, so absorb its square in the multiplier before differentiating.
+    pub fn slip_derivative(
+        self,
+        limits: DVec2,
+        k: DVec2,
+        dk: DVec2,
+        trial_rate: DVec2,
+        log_p: f64,
+    ) -> DVec2 {
+        let n = self.stress / limits / limits;
+        let drive = trial_rate - dk * self.slip;
+        let free = drive / self.denom;
+        let direction = k * n / self.denom;
+        let multiplier = (n.dot(free) - log_p) / n.dot(direction);
+        (drive - free + multiplier * direction) / k
+    }
 }
 
 /// The caller handles traction-free axes separately. `k` is the diagonal
 /// tangent for this particular return, not necessarily the relaxed stiffness.
 pub(super) fn project(trial: DVec2, k: DVec2, limits: DVec2) -> Result<Return, PointError> {
-    if !trial.is_finite() || !k.is_finite() || !limits.is_finite()
-        || k.min_element() <= 0.0 || limits.min_element() <= 0.0 {
+    if !trial.is_finite()
+        || !k.is_finite()
+        || !limits.is_finite()
+        || k.min_element() <= 0.0
+        || limits.min_element() <= 0.0
+    {
         return Err(PointError::InvalidInput);
     }
     let a = trial / limits;
     let norm = a.length();
     if norm <= 1.0 {
-        return Ok(Return { stress: trial, slip: DVec2::ZERO, iterations: 0 });
+        return Ok(Return {
+            stress: trial,
+            denom: DVec2::ONE,
+            slip: DVec2::ZERO,
+            iterations: 0,
+        });
     }
     if trial.x == 0.0 || trial.y == 0.0 {
         let stress = trial.clamp(-limits, limits);
@@ -27,7 +57,12 @@ pub(super) fn project(trial: DVec2, k: DVec2, limits: DVec2) -> Result<Return, P
         if !slip.is_finite() || !stress.dot(slip).is_finite() {
             return Err(PointError::NoConvergence);
         }
-        return Ok(Return { stress, slip, iterations: 1 });
+        return Ok(Return {
+            stress,
+            denom: DVec2::ONE + (stress.dot(slip) * k / limits / limits),
+            slip,
+            iterations: 1,
+        });
     }
 
     let c = k / limits / limits;
@@ -37,8 +72,7 @@ pub(super) fn project(trial: DVec2, k: DVec2, limits: DVec2) -> Result<Return, P
     // Tighten the norm bracket: neither component may exceed one at
     // the root, and both <= 1/sqrt(2) suffice. Start Newton on the
     // convex, positive side of F, including for very unequal stiffnesses.
-    let mut lo = ((norm - 1.0) / c.max_element())
-        .max(((a.abs() - DVec2::ONE) / c).max_element());
+    let mut lo = ((norm - 1.0) / c.max_element()).max(((a.abs() - DVec2::ONE) / c).max_element());
     let mut hi = ((norm - 1.0) / c.min_element())
         .min(((a.abs() * std::f64::consts::SQRT_2 - DVec2::ONE) / c).max_element());
     let mut lambda = lo;
@@ -50,13 +84,30 @@ pub(super) fn project(trial: DVec2, k: DVec2, limits: DVec2) -> Result<Return, P
         if f.abs() <= 1e-12 {
             let slip = lambda * n / limits;
             let heat = t.dot(slip);
-            if !slip.is_finite() || !heat.is_finite() { return Err(PointError::NoConvergence); }
-            if heat < 0.0 { return Err(PointError::NegativeDissipation); }
-            return Ok(Return { stress: t, slip, iterations });
+            if !slip.is_finite() || !heat.is_finite() {
+                return Err(PointError::NoConvergence);
+            }
+            if heat < 0.0 {
+                return Err(PointError::NegativeDissipation);
+            }
+            return Ok(Return {
+                stress: t,
+                denom,
+                slip,
+                iterations,
+            });
         }
-        if f > 0.0 { lo = lambda; } else { hi = lambda; }
+        if f > 0.0 {
+            lo = lambda;
+        } else {
+            hi = lambda;
+        }
         let next = lambda + 0.5 * f / (n * n).dot(c / denom);
-        lambda = if lo < next && next < hi { next } else { lo + 0.5 * (hi - lo) };
+        lambda = if lo < next && next < hi {
+            next
+        } else {
+            lo + 0.5 * (hi - lo)
+        };
     }
     Err(PointError::NoConvergence)
 }

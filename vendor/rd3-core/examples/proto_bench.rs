@@ -24,6 +24,7 @@ fn spawn(root: &AssetRoot, id: &str) -> Vehicle {
         axle_z,
         dims,
     );
+    v.params_mut().auto_shift = true;
     v.place(Vec3::new(0.0, 1.2, 0.0), 0.0);
     v
 }

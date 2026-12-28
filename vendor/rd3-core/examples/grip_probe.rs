@@ -1,9 +1,14 @@
-//! Reproducible tire bench. Run `python3 tools/grip_probe.py [car_id]` from the workspace.
+//! Reproducible SLS bench: cargo run --release -p rd3-core --example grip_probe -- [car_id]
+#[path = "../tests/support/pose.rs"]
+mod pose;
+#[path = "../tests/support/sls.rs"]
+mod sls;
 use glam::Vec3;
 use rd3_core::{
     assets::AssetRoot,
-    sim::{FlatGround, SUBSTEP_HZ, TireInput, Vehicle, VehicleState, nominal_load_n},
+    sim::{FlatGround, SUBSTEP_HZ, Vehicle, VehicleState, nominal_load_n},
 };
+use sls::steady;
 use std::{
     fs,
     io::{BufWriter, Write},
@@ -21,7 +26,7 @@ fn build(root: &AssetRoot, id: &str) -> Vehicle {
     rd3_core::support::vehicle_with_wheel_and_body(&car, wheel, dims.map(|d| d.0), axles, dims)
 }
 
-// Clamp the test rig at the same position, speed and spin for each millisecond.
+// Clamp the test rig at the same position, speed and angular velocity for each millisecond.
 // Retain the vehicle's internal tire lag between steps. Measure FL, using pure
 // lateral slip so rolling resistance does not enter Fy. This is not a road test.
 fn rig(v: &mut Vehicle, pose: VehicleState, angle: f32, steps: usize) -> (f32, f32) {
@@ -35,11 +40,28 @@ fn rig(v: &mut Vehicle, pose: VehicleState, angle: f32, steps: usize) -> (f32, f
         surface: 0,
     };
     for _ in 0..steps {
-        *v.state_mut() = s;
+        pose::hold_pose(v, s);
         v.step(&ground, &Default::default(), DT);
     }
     let w = v.state().wheels[0];
     (w.load_n, -w.force_lat_n)
+}
+
+// Each sample now advances multiple revolutions. Locate the best coarse
+// interval first, then resolve its neighborhood at the original CSV pitch.
+fn scan_peak(end: usize, pitch: f32, measure: impl Fn(f32) -> f32) -> (f32, f32) {
+    let stride = end / 100;
+    let sample = |i: usize| (i, measure(i as f32 * pitch));
+    let (center, _) = (0..=end)
+        .step_by(stride)
+        .map(sample)
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap();
+    let (i, f) = (center.saturating_sub(stride)..=(center + stride).min(end))
+        .map(sample)
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap();
+    (i as f32 * pitch, f)
 }
 
 fn main() -> std::io::Result<()> {
@@ -52,13 +74,12 @@ fn main() -> std::io::Result<()> {
     let nominal = nominal_load_n(v.params());
     let tire = *v.brush();
     println!(
-        "{id} {:?} F0={nominal:.2} N, mu={}, Cx={}, Cy={}, L_long={} m, L_lat={} m",
+        "SLS-M7 {id} {:?} F0={nominal:.2} N, mu={}, k={:?} k1={:?} N/m³ tau={} s",
         tire.profile.class,
         tire.profile.mu_peak,
-        tire.profile.brush_stiffness_long,
-        tire.profile.brush_stiffness_lat,
-        tire.profile.relaxation_length_long_m,
-        tire.profile.relaxation_length_lat_m
+        tire.material.k,
+        tire.material.k1,
+        tire.material.tau
     );
     let mut curves = csv("curves.csv");
     writeln!(
@@ -70,14 +91,14 @@ fn main() -> std::io::Result<()> {
         for k in [0.0, 0.02, 0.04, 0.08] {
             for i in 0..=1200 {
                 let angle = i as f32 * 0.01;
-                let f = tire.steady_force(TireInput {
-                    v_long: k * SPEED,
-                    v_lat: -angle.to_radians().tan() * SPEED,
-                    wheel_surface_speed: SPEED,
+                let f = steady(
+                    &tire,
                     fz,
-                    surface_mu_scale: 1.0,
-                    camber_rad: 0.0,
-                });
+                    SPEED,
+                    -angle.to_radians().tan() * SPEED,
+                    SPEED * (1. + k),
+                    0.,
+                );
                 writeln!(
                     curves,
                     "{ratio},{fz},{k},{angle},{},{},{},{}",
@@ -87,14 +108,7 @@ fn main() -> std::io::Result<()> {
         }
         for i in 1..=2500 {
             let k = i as f32 * 0.0001;
-            let f = tire.steady_force(TireInput {
-                v_long: k * SPEED,
-                v_lat: -0.0,
-                wheel_surface_speed: SPEED,
-                fz,
-                surface_mu_scale: 1.0,
-                camber_rad: 0.0,
-            });
+            let f = steady(&tire, fz, SPEED, 0., SPEED * (1. + k), 0.);
             writeln!(
                 curves,
                 "{ratio},{fz},{k},0,{},{},{},{}",
@@ -125,21 +139,17 @@ fn main() -> std::io::Result<()> {
             (fz / target - 1.0).abs() < 0.001,
             "fixture could not reach {target} N"
         );
-        let peak = (0..=3000)
-            .map(|j| {
-                let angle = j as f32 * 0.01;
-                let f = tire.steady_force(TireInput {
-                    v_long: SPEED,
-                    v_lat: -SPEED * angle.to_radians().tan(),
-                    wheel_surface_speed: SPEED,
-                    fz,
-                    surface_mu_scale: 1.0,
-                    camber_rad: 0.0,
-                });
-                (angle, -f.fy)
-            })
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .unwrap();
+        let peak = scan_peak(3000, 0.01, |angle| {
+            -steady(
+                &tire,
+                fz,
+                SPEED,
+                SPEED * angle.to_radians().tan(),
+                SPEED,
+                0.,
+            )
+            .fy
+        });
         let (_, vehicle_fy) = rig(&mut v, pose, peak.0, 150);
         writeln!(
             loads,
@@ -151,14 +161,7 @@ fn main() -> std::io::Result<()> {
         )?;
     }
     for vy in [-1e-5, -0.0, 0.0, 1e-5] {
-        let f = tire.steady_force(TireInput {
-            v_long: 0.01 * SPEED,
-            v_lat: -vy,
-            wheel_surface_speed: SPEED,
-            fz: nominal,
-            surface_mu_scale: 1.0,
-            camber_rad: 0.0,
-        });
+        let f = steady(&tire, nominal, SPEED, vy, 1.01 * SPEED, 0.);
         println!("k=1% vlat={vy:+} m/s Fy={:+.5} N Mz={:+.6} Nm", f.fy, f.mz);
     }
     let mut fleet = csv("fleet.csv");
@@ -167,22 +170,10 @@ fn main() -> std::io::Result<()> {
         let car = build(&root, &entry.car_id);
         let t = car.brush();
         let fz = nominal_load_n(car.params());
-        // Equivalent slips kappa and tan(alpha) share the same brush input.
-        let (slip, mu) = (0..=10000)
-            .map(|j| {
-                let s = j as f32 * 0.0001;
-                let f = t.steady_force(TireInput {
-                    v_long: s * SPEED,
-                    v_lat: 0.0,
-                    wheel_surface_speed: SPEED,
-                    fz,
-                    surface_mu_scale: 1.0,
-                    camber_rad: 0.0,
-                });
-                (s, f.fx / fz)
-            })
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .unwrap();
+        // peak_deg is the equivalent angle atan(kappa), not a lateral scan.
+        let (slip, mu) = scan_peak(10000, 0.0001, |s| {
+            steady(t, fz, SPEED, 0., SPEED * (1. + s), 0.).fx / fz
+        });
         writeln!(
             fleet,
             "{},{:?},{fz},{},{},{mu}",

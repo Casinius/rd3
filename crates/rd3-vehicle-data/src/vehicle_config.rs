@@ -46,6 +46,7 @@ pub struct VehicleConfig {
     #[serde(default)]
     pub gear_ratios: Option<Vec<f32>>,
     pub reverse_ratio: Option<f32>,
+    pub auto_shift: Option<bool>,
     #[serde(default, deserialize_with = "read_differential")]
     pub differential: Option<Differential>,
     #[serde(default, deserialize_with = "read_differential")]

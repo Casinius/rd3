@@ -24,6 +24,7 @@ fn main() {
     }
     let full = VehicleInput {
         throttle: 1.0,
+        request_auto_shift: true,
         ..Default::default()
     };
     // average tractive force over 0-100

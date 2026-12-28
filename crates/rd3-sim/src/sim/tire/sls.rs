@@ -90,6 +90,14 @@ impl Material {
                 (1. - 2. * beta + a) / (r * r),
             )
         };
+        // One inventory clock requires the same free-recovery time on
+        // both participating axes. A pure spring stores no free energy.
+        let rho = self.k1 / self.k;
+        if !rho.is_finite()
+            || (rho.min_element() > 0. && (rho.x - rho.y).abs() > 1e-12 * rho.max_element())
+        {
+            return Err(PointError::InvalidInput);
+        }
         let k_alg = self.k + beta * self.k1;
         if !k_alg.is_finite() {
             return Err(PointError::InvalidInput);
@@ -129,13 +137,17 @@ impl Material {
 
     /// Remove traction instantaneously at fixed dashpot deformation.
     pub fn unload(self, s: State) -> State {
-        let u = (self.k1 * s.u - s.q) / (self.k + self.k1);
+        let u = DVec2::select(
+            self.k1.cmpgt(DVec2::ZERO),
+            (self.k1 * s.u - s.q) / (self.k + self.k1),
+            DVec2::ZERO,
+        );
         State { u, q: -self.k * u }
     }
 
     /// Ring materials have a shared branch/equilibrium ratio on both axes.
     pub fn free_tau(self) -> f64 {
-        self.tau * (1. + self.k1.x / self.k.x)
+        self.tau * (1. + (self.k1 / self.k).max_element())
     }
 
     pub fn recover(self, unloaded: State, dt: f64) -> State {
@@ -158,7 +170,10 @@ impl Prepared {
         } else {
             self.alpha * old.q + w
         };
-        State { u: old.u + du, q }
+        State {
+            u: old.u + du,
+            q: DVec2::select(self.material.k1.cmpgt(DVec2::ZERO), q, DVec2::ZERO),
+        }
     }
 
     #[inline]
@@ -268,6 +283,25 @@ mod tests {
         }
         close(harmonic.x, 2.5e8, 2e-6);
         close(harmonic.y, 0.5e8, 2e-6);
+    }
+    #[test]
+    fn recovery_when_only_lateral_branch_is_present() {
+        let mut m = rubber();
+        m.k1.x = 0.;
+        let s = State {
+            u: DVec2::ONE,
+            q: DVec2::X,
+        };
+        assert_eq!(m.prepare(0.001).unwrap().advance(s, DVec2::ZERO).q.x, 0.);
+        let free = m.unload(s);
+        assert_eq!(free.u.x, 0.);
+        close(
+            m.recover(free, 0.006).u.y,
+            1. / (3. * std::f64::consts::E),
+            1e-13,
+        );
+        m.k1.x = 2e8;
+        assert!(m.prepare(0.001).is_err());
     }
     #[test]
     fn tiny_intervals_and_elastic_limit() {
