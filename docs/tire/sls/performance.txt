@@ -1,0 +1,33 @@
+# pre
+Vehicle::step, FlatGround, 1 kHz, 64 x 32 steps/case, x86_64
+Straight material=true: p50=474.989 us p95=762.859 us alloc+realloc=0 total heap=539055 B [active,swept,probes,iters]=[286.5625, 305.3125, 16.0, 156.84375] residual_max=0.000061 Nms
+CombinedSlide material=true: p50=5061.807 us p95=6010.691 us alloc+realloc=0 total heap=473384 B [active,swept,probes,iters]=[280.9375, 315.125, 16.0, 76424.28125] residual_max=0.000183 Nms
+RearLock material=true: p50=1258.432 us p95=1920.141 us alloc+realloc=0 total heap=473384 B [active,swept,probes,iters]=[285.0, 297.03125, 16.0, 12951.40625] residual_max=0.000015 Nms
+Burnout material=true: p50=2455.350 us p95=3053.452 us alloc+realloc=0 total heap=473384 B [active,swept,probes,iters]=[284.6875, 302.65625, 16.0, 26691.28125] residual_max=0.000122 Nms
+HighSpeed material=true: p50=1654.290 us p95=2303.285 us alloc+realloc=0 total heap=473384 B [active,swept,probes,iters]=[285.9375, 371.71875, 16.0, 1057.84375] residual_max=0.000244 Nms
+# post
+SLS-C-v1 rho=0.25 tau_s=0.004 Vehicle::step, FlatGround, 1 kHz, 64 x 32 steps/case, x86_64
+Straight: p50=251.853 us p95=425.526 us alloc+realloc=0 total heap=601007 B [active,swept,probes,iters,accepted_splits,fd_pairs]=[286.5625, 305.3125, 8.0, 80.09375, 3.09375, 0.0] residual_max=0.000031 Nms
+CombinedSlide: p50=2778.611 us p95=3374.638 us alloc+realloc=0 total heap=535336 B [active,swept,probes,iters,accepted_splits,fd_pairs]=[280.9375, 315.125, 8.0, 38173.46875, 5893.25, 0.0] residual_max=0.000122 Nms
+RearLock: p50=418.105 us p95=636.696 us alloc+realloc=0 total heap=535336 B [active,swept,probes,iters,accepted_splits,fd_pairs]=[285.0, 297.03125, 6.0, 3294.53125, 1203.34375, 0.0] residual_max=0.000008 Nms
+Burnout: p50=1333.115 us p95=1758.682 us alloc+realloc=0 total heap=535336 B [active,swept,probes,iters,accepted_splits,fd_pairs]=[284.6875, 302.65625, 8.0, 13341.125, 2970.6875, 0.0] residual_max=0.000061 Nms
+HighSpeed: p50=863.572 us p95=1163.243 us alloc+realloc=0 total heap=535336 B [active,swept,probes,iters,accepted_splits,fd_pairs]=[285.9375, 371.71875, 8.0, 524.65625, 2.25, 0.0] residual_max=0.000244 Nms
+# final
+SLS-C-v1 dt=0.001 stationary_peak_N=[0.3639157, 0.2059419] brake_m=26.93728
+SLS-C-v1 dt=0.0016666667 stationary_peak_N=[0.0805625, 0.16200893] brake_m=26.924273
+SLS-C-v1 rho=0.25 tau_s=0.004 Vehicle::step, FlatGround, 1 kHz, 64 x 32 steps/case, x86_64
+Straight: p50=252.931 us p95=421.301 us alloc+realloc=0 total heap=601231 B [active,swept,probes,iters,accepted_splits,fd_pairs]=[286.5625, 305.3125, 8.0, 80.03125, 3.09375, 0.0] residual_max=0.000031 Nms
+4x solve Straight: p50=182.020 us p95=304.311 us alloc+realloc=0 probes/wheel=1.375 FD=0/8192
+CombinedSlide: p50=1832.595 us p95=2486.104 us alloc+realloc=0 total heap=535560 B [active,swept,probes,iters,accepted_splits,fd_pairs]=[280.9375, 315.125, 8.0, 20797.78125, 1749.40625, 0.0] residual_max=0.000122 Nms
+4x solve CombinedSlide: p50=1505.772 us p95=2006.938 us alloc+realloc=0 probes/wheel=1.491 FD=0/8192
+RearLock: p50=279.633 us p95=449.776 us alloc+realloc=0 total heap=535560 B [active,swept,probes,iters,accepted_splits,fd_pairs]=[285.0, 297.03125, 6.0, 1240.09375, 175.65625, 0.0] residual_max=0.000008 Nms
+4x solve RearLock: p50=186.073 us p95=313.629 us alloc+realloc=0 probes/wheel=1.496 FD=0/8192
+Burnout: p50=990.629 us p95=1499.335 us alloc+realloc=0 total heap=535560 B [active,swept,probes,iters,accepted_splits,fd_pairs]=[284.6875, 302.65625, 8.0, 7513.03125, 1111.875, 0.0] residual_max=0.000061 Nms
+4x solve Burnout: p50=754.047 us p95=1128.243 us alloc+realloc=0 probes/wheel=1.990 FD=0/8192
+HighSpeed: p50=949.260 us p95=1572.909 us alloc+realloc=0 total heap=535560 B [active,swept,probes,iters,accepted_splits,fd_pairs]=[285.9375, 371.71875, 8.0, 520.0, 0.6875, 0.0] residual_max=0.000244 Nms
+4x solve HighSpeed: p50=641.038 us p95=1101.843 us alloc+realloc=0 probes/wheel=1.236 FD=0/8192
+SLS-C-v1 update×600: mean 21.443 ms  p50 20.458  p95 35.501  p99 38.559  max 40.782  (4 台车, 1 kHz 子步)
+# M6 snapshot additional whole vehicle and field runs
+material=false dt=0.001 stationary_peak_N=[0.30963397, 0.23197764] brake_m=26.918169
+material=false dt=0.0016666667 stationary_peak_N=[0.072662644, 0.16946101] brake_m=26.905043
+update×600: mean 4.239 ms  p50 4.147  p99 5.697  max 6.350  (4 台车, 1 kHz 子步)

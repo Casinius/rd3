@@ -1,0 +1,10 @@
+class,model,fz_N,axis,slope_N,peak_N,peak_slip,post_N,t63_ms,d63_m
+Street,Lagrangian,3500,long,89330.461,3402.063,0.160,3000.622,5,0.100
+Street,Lagrangian,3500,lat,77999.789,3082.289,0.130,2701.777,5,0.100
+Street,Lagrangian,3500,combined,85138.594,3293.738,0.140,2894.678,5,0.100
+Slick,Lagrangian,3500,long,240617.203,6402.696,0.080,5985.828,6,0.120
+Slick,Lagrangian,3500,lat,220737.625,6023.286,0.105,5618.116,6,0.120
+Slick,Lagrangian,3500,combined,233383.812,6285.977,0.115,5856.320,6,0.120
+Rally,Lagrangian,3500,long,53100.699,2548.144,0.140,2339.451,6,0.120
+Rally,Lagrangian,3500,lat,44820.512,2196.452,0.175,2047.592,6,0.120
+Rally,Lagrangian,3500,combined,50135.000,2448.892,0.145,2243.663,6,0.120

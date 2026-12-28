@@ -1,0 +1,6 @@
+model=SLS-C-v1 rho=0.25 tau_s=0.004 standard_sectors=96 hz=1000 near_zero_J=0.000001
+Source: docs/TIRE_SLS_PLAN.md M7/M8/M10; synthetic profiles from tire/tests.rs. C only; no independent post-peak evidence supplied to justify D.
+M5 curves p_slip_W = total heat power. matrix/sweep: M0 final-step protocol; sweep is Street nominal, fixed temperature. Feedback starts cold per trace.
+five_lane: load shares .1/.2/.3/.25/.15, surface .35/.5/.75/.9/1, yaw 0.7 rad/s, camber 0.04 rad. Normal impulse reported for wheel, each active lane checked to 1e-5 each step.
+periodic: last turn, check periodic flag before using pooled ripple. cycles: final 20 ms after 200 ms conditioning; energy.csv: individual M5 windows, not closed cycles.
+Not provided by this rig: frozen A/B comparison (M6 snapshot), independent measured data, full vehicle stopping distance (locked-stop proxy only), i5-2500 and full-race timing. Release not established.
