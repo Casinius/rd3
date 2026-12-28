@@ -19,6 +19,8 @@
 //! 本层不计算轮胎几何、刷毛刚度或时间积分；调用方必须把载荷/滑移/camber 换算
 //! 成这里的无量纲或力输入。
 
+use glam::Vec2;
+
 use crate::tire_profile::{TireClass, TireProfile};
 
 /// 摩擦本构及其标定得到的形状峰值。
@@ -271,4 +273,219 @@ pub(crate) fn smooth_friction_scale(r: f32) -> f32 {
     let denom = (r + 1.0 - 2.0 * SMOOTH_ELLIPSE_ONSET).max(1e-12);
     let g = 1.0 - eps * eps / denom;
     g / r
+}
+
+/// 材料点的法向返回。两轴共用速度倍率，故椭圆的轴比不随滑速改变。
+/// 记 L=p·μs，b_i ∝ K_i/L_i²（最小分量归一到 1），塑性乘子 λ≥0：
+/// τ_i = trial_i/(1+λ b_i)，ds_i = λ b_i τ_i/K_i，故 ds 平行于 τ/L²。
+/// 只需求一个标量根，不做内外两层椭圆投影迭代。
+pub(super) struct PointReturn {
+    pub trial: Vec2,
+    pub k: Vec2,
+    pub limit: Vec2,
+    pub dynamic_ratio: f32,
+    pub vc: f32,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Slide {
+    pub stress: Vec2,
+    pub slip: Vec2,
+    pub jump: bool,
+}
+
+struct Equation {
+    b: Vec2,
+    z2: Vec2,
+    w2: Vec2,
+    floor2: f32,
+}
+
+impl PointReturn {
+    /// 从静止选最小正根；续滑选与上一步滑速最近的正根。None 表示分支终止。
+    pub fn solve(&self, h: f32, previous: f32, iterations: &mut u32) -> Result<Option<Slide>, ()> {
+        let z = self.trial / self.limit;
+        let r2 = z.length_squared();
+        let floor2 = self.dynamic_ratio * self.dynamic_ratio;
+        if r2 <= floor2 {
+            return Ok(None);
+        }
+        let b = self.k / (self.limit * self.limit);
+        let b = b / b.min_element();
+        let w = self.trial / self.k * b / (self.vc * h);
+        let eq = Equation {
+            b,
+            z2: z * z,
+            w2: w * w,
+            floor2,
+        };
+        let r = r2.sqrt();
+        let hi = r / self.dynamic_ratio - 1.0;
+        let mut nearest = None;
+        let mut distance = f32::INFINITY;
+        let mut consider = |lo: f32, upper: f32| {
+            let lambda = eq.root(lo, upper.min(hi), iterations)?;
+            let stress = self.trial / (Vec2::ONE + b * lambda);
+            let slip = stress / self.k * (b * lambda);
+            let speed = slip.length() / h;
+            let difference = (speed - previous).abs();
+            if difference < distance && speed > 0.0 {
+                distance = difference;
+                // 在衰减斜率峰值附近 (v≈0.6vc) 检查跨支。沿固定试应力
+                // 方向增载，若 -d log μ/d log v > max(b)λ 则该处反折。
+                // λ ≤ (v/μ) / min(L b/K)，用此充分条件触发二分重试。
+                let pivot = 0.6 * self.vc;
+                let crosses = (speed - pivot) * (previous - pivot) < 0.0;
+                let jump = if crosses && floor2 < 1.0 {
+                    let capacity = (self.limit * b / self.k).min_element();
+                    let fade = ((1.0 + 0.36 * floor2) / 1.36).sqrt();
+                    let weakening = (1.0 - floor2) * 0.6 / (1.36 * 1.36 * fade);
+                    capacity * weakening > self.vc * h * b.max_element()
+                } else {
+                    false
+                };
+                nearest = Some(Slide { stress, slip, jump });
+            }
+            Ok(())
+        };
+
+        // -d log(μ)/d log(v) ≤ (1-d)/(1+d)，也 ≤ (1-d²)·v/(2vc)。
+        // -d log(r)/d log(v) ≥ λ，且根上 λ ≥ (r_trial-1)/max(b)。
+        // 常见的大滑移、弱衰减及恒 μ 情况只可能有一个向下过零的根。
+        let drop = 1.0 - floor2;
+        let d = self.dynamic_ratio;
+        if r - 1.0 >= b.max_element() * (1.0 - d) / (1.0 + d)
+            || drop * drop * eq.w2.element_sum() <= 4.0
+        {
+            if r2 > 1.0 {
+                consider(0.0, hi)?;
+            }
+        } else {
+            eq.isolate(&mut consider)?;
+        }
+        Ok(nearest)
+    }
+}
+
+impl Equation {
+    /// μ²/μs² = d² + (1-d²)/(1+v²/vc²)。返回平方残差及对 λ 的导数。
+    #[inline]
+    fn evaluate(&self, lambda: f32) -> (f32, f32) {
+        let q = (Vec2::ONE + self.b * lambda).recip();
+        let z2 = self.z2 * q * q;
+        let w2 = self.w2 * q * q;
+        let inv = 1.0 / (1.0 + lambda * lambda * w2.element_sum());
+        let fade = (1.0 - self.floor2) * inv;
+        let value = z2.element_sum() - (self.floor2 + fade);
+        let slope = 2.0 * (fade * inv * lambda * w2.dot(q) - z2.dot(self.b * q));
+        (value, slope)
+    }
+
+    /// 带区间保护的 Newton；不能仅凭步长判定收敛（短驻留时衰减很陡）。
+    fn root(&self, mut lo: f32, mut hi: f32, iterations: &mut u32) -> Result<f32, ()> {
+        // λ=0 恰在静态面时，右邻域残差为负，零根不属于续滑支路。
+        let lower = self.evaluate(lo).0;
+        // Bernstein subdivision may put the root exactly on a shared edge.
+        // A one-ulp sign error there must not reverse the search direction.
+        if lo > 0.0 && lower.abs() <= 1.5e-6 {
+            return Ok(lo);
+        }
+        let descending = lower > 0.0;
+        let mut x = if lo == 0.0 && descending {
+            // 以静态面起步，保留刚越界时很小的塑性增量。
+            ((self.z2.element_sum().sqrt() - 1.0) / self.b.max_element()).max(0.0)
+        } else {
+            (lo + hi) * 0.5
+        };
+        for i in 0..32 {
+            *iterations += 1;
+            let (value, slope) = self.evaluate(x);
+            if value.abs() <= 1.5e-6 && x > 0.0 {
+                return Ok(x);
+            }
+            if (value > 0.0) == descending {
+                lo = x;
+            } else {
+                hi = x;
+            }
+            let next = x - value / slope;
+            x = if i < 8 && next > lo && next < hi {
+                next
+            } else {
+                (lo + hi) * 0.5
+            };
+        }
+        Err(())
+    }
+
+    /// 仅在可能多根的窄区间使用。消去正分母：D=∏(1+b_i λ)²，
+    /// r²=Z/D，(v/vc)²=λ²W/D，P=(Z-D)D + λ²(Z-d²D)W。
+    /// 令 t=λ/(1+λ)，P 的幂系数除以二项式系数即 (1-t)^8 P 的
+    /// Bernstein 系数。按符号变化数隔离根，避免等距扫速漏掉折点旁的近根。
+    fn isolate(&self, visit: &mut impl FnMut(f32, f32) -> Result<(), ()>) -> Result<(), ()> {
+        let a = self.b.x + self.b.y;
+        let b = self.b.x * self.b.y;
+        let denom = [1.0, 2.0 * a, a * a + 2.0 * b, 2.0 * a * b, b * b];
+        let other = Vec2::new(self.b.y, self.b.x);
+        let quadratic = |v: Vec2| [v.element_sum(), 2.0 * v.dot(other), v.dot(other * other)];
+        let z = quadratic(self.z2);
+        let w = quadratic(self.w2);
+        let mut coeff = [0.0; 9];
+        for i in 0..5 {
+            let zi = if i < 3 { z[i] } else { 0.0 };
+            for j in 0..5 {
+                coeff[i + j] += (zi - denom[i]) * denom[j];
+            }
+            for j in 0..3 {
+                coeff[i + j + 2] += (zi - self.floor2 * denom[i]) * w[j];
+            }
+        }
+        for (c, binom) in coeff
+            .iter_mut()
+            .zip([1., 8., 28., 56., 70., 56., 28., 8., 1.])
+        {
+            *c /= binom;
+        }
+        Self::split(coeff, 0.0, 1.0, 0, visit)
+    }
+
+    fn split(
+        mut c: [f32; 9],
+        lo: f32,
+        hi: f32,
+        depth: u32,
+        visit: &mut impl FnMut(f32, f32) -> Result<(), ()>,
+    ) -> Result<(), ()> {
+        let mut changes = 0;
+        let mut last = 0.0;
+        for x in c {
+            if x != 0.0 {
+                changes += u32::from(last != 0.0 && (last > 0.0) != (x > 0.0));
+                last = x;
+            }
+        }
+        if changes == 0 {
+            return Ok(());
+        }
+        if changes == 1 {
+            return visit(lo / (1.0 - lo), hi / (1.0 - hi));
+        }
+        if depth == 22 {
+            return Err(());
+        }
+        let mut left = [0.0; 9];
+        left[0] = c[0];
+        for i in 1..=8 {
+            for j in 0..=8 - i {
+                c[j] = 0.5 * (c[j] + c[j + 1]);
+            }
+            left[i] = c[0];
+        }
+        let mid = 0.5 * (lo + hi);
+        Self::split(left, lo, mid, depth + 1, visit)?;
+        if c[0] == 0.0 {
+            visit(mid / (1.0 - mid), mid / (1.0 - mid))?;
+        }
+        Self::split(c, mid, hi, depth + 1, visit)
+    }
 }
